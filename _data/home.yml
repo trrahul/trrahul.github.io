@@ -1,7 +1,7 @@
 # Home page profile (rendered at the top of the home page).
 # Edit the copy here without touching the layout.
 profile:
-  name: Rahul
+  name: Rahul's Notes
   # Literal block: the line break is intentional and rendered via newline_to_br.
   blurb: |-
     A collection of notes on software, books and other things I find interesting.
