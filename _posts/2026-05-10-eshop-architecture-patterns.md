@@ -1,27 +1,31 @@
 ---
 layout: post
 title: eShop Architecture Patterns
-description: A concise note on every architecture pattern used across the eShop services.
+description: How the services in Microsoft's eShop reference application are organised and how they communicate, followed through the placing of an order.
 date: 2026-05-10 13:08:07 +05:30
 categories: [Study]
 tags: [csharp, design]
 mermaid: true
 ---
 
-[eShop](https://github.com/dotnet/eShop) is Microsoft's reference e-commerce app for .NET, built as a set of small services instead of one big program. I went through it to work out which architecture patterns it uses and where.
+[eShop](https://github.com/dotnet/eShop) is Microsoft's reference implementation of an e-commerce application built using .NET. The application consists of several services, each responsible for a different part of the system, such as maintaining the product catalogue, managing shopping carts and processing orders.
 
----
+I went through the source code to understand how these services are organised, how they communicate with one another, and how some of the commonly discussed architecture patterns are implemented in practice. Placing an order is a particularly useful example because it involves several services and brings together much of the architecture used throughout the application.
 
-## 1. .NET Aspire orchestration
+## 1. Orchestration with .NET Aspire
 
 Source: [`src/eShop.AppHost/Program.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/eShop.AppHost/Program.cs)
 
-Aspire is the conductor. One file declares every bit of infrastructure and every service, and it wires them together:
+The AppHost project is a good place to start when exploring the application because it describes the services that make up eShop and the infrastructure they depend on. Rather than requiring each service to be configured and started independently during development, eShop uses .NET Aspire to manage these dependencies.
+
+The following portion of the AppHost declares the Redis, RabbitMQ and PostgreSQL instances used by the application.
 
 ```csharp
 var redis = builder.AddRedis("redis");
+
 var rabbitMq = builder.AddRabbitMQ("eventbus")
     .WithLifetime(ContainerLifetime.Persistent);
+
 var postgres = builder.AddPostgres("postgres")
     .WithImage("ankane/pgvector")
     .WithImageTag("latest")
@@ -33,82 +37,93 @@ var orderDb = postgres.AddDatabase("orderingdb");
 var webhooksDb = postgres.AddDatabase("webhooksdb");
 ```
 
-Each service then states, in code, what it depends on:
+Although several services use PostgreSQL, each has its own database. The catalogue service, for example, does not need to know how orders are stored, and the ordering service does not query the catalogue database directly. This is an example of the database-per-service pattern, even though the databases in this configuration are hosted on the same PostgreSQL instance.
+
+Once the infrastructure has been declared, each application service can specify which of these resources it needs.
 
 ```csharp
 var basketApi = builder.AddProject<Projects.Basket_API>("basket-api")
-    .WithReference(redis)                      // "basket-api needs Redis"
-    .WithReference(rabbitMq).WaitFor(rabbitMq) // "...and RabbitMQ, wait for it"
+    .WithReference(redis)
+    .WithReference(rabbitMq)
+    .WaitFor(rabbitMq)
     .WithEnvironment("Identity__Url", identityEndpoint);
 ```
 
-From those few declarations, Aspire:
+The Basket API depends on Redis for storing shopping carts and RabbitMQ for receiving integration events. By declaring these dependencies through `WithReference()`, the application allows Aspire to provide the appropriate connection information to the service. The call to `WaitFor(rabbitMq)` also instructs Aspire to wait for RabbitMQ to become ready before starting the Basket API.
 
-- Spins up the Redis, RabbitMQ, and PostgreSQL containers automatically
+Aspire takes care of starting the containers, supplying configuration through environment variables and making services discoverable by name. It also provides a dashboard from which we can examine the logs, traces, metrics and health of the individual services. This is particularly useful during development because investigating a request may involve looking at the behaviour of several services rather than a single application.
 
-- Injects each service's connection strings as environment variables
-
-- Enforces startup ordering (`.WaitFor(...)`)
-
-- Enables service discovery, so services reference each other by name (`"basket-api"`, `"catalog-api"`)
-
-- Provides a dashboard with health checks, logs, traces, and metrics
-
-Each service also pulls in a shared set of defaults from [`src/eShop.ServiceDefaults/Extensions.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/eShop.ServiceDefaults/Extensions.cs). Most call `AddServiceDefaults()`, which switches on OpenTelemetry, health checks, resilient HTTP clients, and service discovery in one line. Basket.API and OrderProcessor call the lighter `AddBasicServiceDefaults()` instead (just OpenTelemetry and health checks), skipping the outgoing-HTTP resilience so Polly can be trimmed out of those two.
-
+There is also a shared project called [`eShop.ServiceDefaults`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/eShop.ServiceDefaults/Extensions.cs), which contains configuration that would otherwise have to be repeated across the services. Most services call `AddServiceDefaults()` to configure OpenTelemetry, health checks, service discovery and resilience for outgoing HTTP requests. The Basket API and OrderProcessor use `AddBasicServiceDefaults()` instead, which includes telemetry and health checks without the additional HTTP client configuration they do not require.
 
 {% include diagram.html name="eshop-aspire-orchestration" alt="Aspire AppHost wiring: WebApp and services reference shared infrastructure (RabbitMQ, Redis) and per-service PostgreSQL databases" %}
 
----
+## 2. Communication between services
 
-## 2. Three communication patterns
+There are three principal forms of communication used in eShop: HTTP APIs, gRPC and asynchronous messages sent through RabbitMQ. The appropriate mechanism depends largely on whether the caller needs an immediate result and how the services are expected to interact with one another.
 
-The services talk to each other in three different ways, and the choice is deliberate every time.
+### HTTP APIs
 
-### Pattern A: synchronous HTTP REST (solid arrows)
+The catalogue and ordering services expose HTTP APIs. These are useful for operations where the caller needs a response before it can continue, such as retrieving a list of products or displaying the details of an existing order.
 
-This is for when a caller needs an answer right now: loading the product catalog, viewing order history.
+For example, when a customer opens the product catalogue, the Blazor web application retrieves the relevant information from the Catalogue API, which in turn queries its PostgreSQL database.
 
-```text
-Browser → WebApp (Blazor) → HTTP GET → Catalog.API → PostgreSQL
+```mermaid
+flowchart LR
+    Browser --> WebApp[Blazor WebApp]
+    WebApp -->|HTTP GET| Catalog[Catalog API]
+    Catalog --> DB[(PostgreSQL)]
 ```
 
-The Ordering API ([`src/Ordering.API/Apis/OrdersApi.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Apis/OrdersApi.cs)) defines its endpoints with minimal APIs:
+The Ordering API defines its endpoints using ASP.NET Core's minimal APIs. The following example is from [`src/Ordering.API/Apis/OrdersApi.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Apis/OrdersApi.cs).
 
 ```csharp
 var api = app.MapGroup("api/orders").HasApiVersion(1.0);
+
 api.MapGet("{orderId:int}", GetOrderAsync);
 api.MapPost("/", CreateOrderAsync);
 ```
 
-### Pattern B: synchronous gRPC
+The caller does not need to know anything about how orders are represented internally or how they are stored. It communicates with the service through its HTTP endpoints, and the service remains responsible for retrieving and modifying its own data.
 
-This is for where speed matters most: the shopping cart. The Basket API uses gRPC instead of REST. gRPC lets one service call another's methods almost as if they were local, sending compact binary messages over HTTP/2 rather than JSON text over HTTP/1.1.
+### gRPC
 
-The server ([`src/Basket.API/Grpc/BasketService.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Basket.API/Grpc/BasketService.cs)):
+The Basket API uses gRPC rather than a conventional JSON-based HTTP API. Unlike an API where the client constructs HTTP requests and interprets JSON responses, gRPC allows us to define the operations and message types in a [`.proto` file](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Basket.API/Proto/basket.proto). Code for both the client and the server can then be generated from that definition.
+
+The [implementation of the Basket service](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Basket.API/Grpc/BasketService.cs) inherits from one of these generated classes.
 
 ```csharp
 public class BasketService(
     IBasketRepository repository,
-    ILogger<BasketService> logger) : Basket.BasketBase  // generated from .proto file
+    ILogger<BasketService> logger) : Basket.BasketBase
 {
     public override async Task<CustomerBasketResponse> GetBasket(
-        GetBasketRequest request, ServerCallContext context)
+        GetBasketRequest request,
+        ServerCallContext context)
     {
         var userId = context.GetUserIdentity();
-        var data = await repository.GetBasketAsync(userId);  // reads from Redis
+        var data = await repository.GetBasketAsync(userId);
+
         return MapToCustomerBasketResponse(data);
     }
 }
 ```
 
-Cart operations happen constantly (add an item, remove an item), and gRPC fits that workload better than REST/JSON for three reasons:
+When the web application calls `GetBasket`, the generated client serialises the request and sends it to the Basket API. The service obtains the identity of the customer from the request context, retrieves the customer's basket from Redis and returns a response using the generated message type.
 
-1. Binary serialization (Protocol Buffers). REST sends human-readable JSON text (`{"productId": 42, "quantity": 1}`). gRPC sends the same data as compact binary bytes, following a schema written in a `.proto` file. The field names aren't sent at all, just field numbers and values, so the payload is generally smaller than the equivalent JSON. Less data means less time on the wire and less CPU spent parsing, though exactly how much smaller depends on the message.
+One advantage of gRPC is its use of Protocol Buffers for serialisation. Consider a small JSON message representing an item in a shopping cart.
 
-2. HTTP/2 multiplexing. REST typically runs on HTTP/1.1, where each request-response holds a connection until it's done. If the WebApp wants to send "get basket" and "update basket" at the same time, HTTP/1.1 either queues them (head-of-line blocking) or opens a second TCP connection. HTTP/2, which gRPC requires, packs many requests onto a single TCP connection as interleaved binary frames. For a cart with rapid back-and-forth, that removes a lot of connection overhead.
+```json
+{
+    "productId": 42,
+    "quantity": 1
+}
+```
 
-3. Strongly-typed code generation. The [`.proto` schema file](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Basket.API/Proto/basket.proto) generates both the C# server base class and the client stub at build time. There's no hand-written URL construction, no JSON serializer mismatch, and no runtime reflection. That isn't a speed advantage, but it deletes a whole class of serialization bugs.
+The names of the fields are included in the JSON message every time it is transmitted. With Protocol Buffers, both the sender and the receiver already have a definition of the message, so the fields can be represented using numeric identifiers rather than their full names. The resulting binary representation is generally smaller than the equivalent JSON message, although the difference depends on the structure and contents of the message.
+
+Another advantage comes from the use of HTTP/2, which allows several requests to be transmitted concurrently over a single TCP connection. HTTP/1.1 clients commonly maintain several connections to a server when they need to perform multiple requests concurrently. With HTTP/2, the requests and responses can instead be divided into frames and interleaved over the same connection.
+
+I wrote about this mechanism separately in my post on [HTTP/2 multiplexing](/posts/http2-multiplexing/). It is worth noting that this advantage is not exclusive to gRPC, since a conventional HTTP API can also use HTTP/2.
 
 ```mermaid
 sequenceDiagram
@@ -116,26 +131,28 @@ sequenceDiagram
     participant B as Basket API
     participant R as Redis
 
-    Note over W,B: gRPC over HTTP/2 (single connection)
+    W->>B: GetBasket
+    B->>R: Retrieve basket
+    R-->>B: Basket data
+    B-->>W: CustomerBasketResponse
 
-    W->>B: GetBasket (binary Protobuf)
-    B->>R: GET basket:userId
-    R-->>B: cached basket data
-    B-->>W: CustomerBasketResponse (binary Protobuf)
-
-    W->>B: UpdateBasket (binary Protobuf)
-    B->>R: SET basket:userId
+    W->>B: UpdateBasket
+    B->>R: Store basket
     R-->>B: OK
-    B-->>W: CustomerBasketResponse (binary Protobuf)
+    B-->>W: CustomerBasketResponse
 ```
 
-gRPC is the wrong fit in a few common cases: when the client is a browser (gRPC-Web exists but adds complexity), when you want human-readable traffic for debugging (JSON is easier to eyeball), or when the API is public-facing (REST and OpenAPI have the better tooling ecosystem). The Catalog and Ordering APIs use REST for those reasons.
+The generated client and server code also reduces the amount of code that developers need to maintain themselves. Both sides use message types generated from the same schema, rather than maintaining separate representations of the request and response and relying on them to remain compatible.
 
-### Pattern C: asynchronous events via RabbitMQ
+There are situations where an ordinary HTTP API is more convenient. JSON messages are easier to inspect manually, and HTTP APIs are generally easier to consume directly from browsers and external applications. The eShop architecture uses both forms of communication rather than requiring every service to expose the same kind of API.
 
-When something happens in one service that other services need to know about, the service it happened in publishes an integration event to RabbitMQ and moves on. It doesn't know or care who's listening. That's the whole point: the services stay decoupled, and you can add a new listener later without touching the publisher.
+### Asynchronous communication through RabbitMQ
 
-The base class ([`src/EventBus/Events/IntegrationEvent.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/EventBus/Events/IntegrationEvent.cs)):
+Not every interaction between services requires an immediate response. When an order is created, for example, the ordering service needs to inform the basket service so that it can remove the items from the customer's shopping cart. The ordering service does not need to call the basket service directly to make this happen.
+
+Instead, it publishes an integration event describing what has happened. The basket service subscribes to that event and decides what it needs to do when it receives one. Other services can subscribe to the same event without requiring the ordering service to be modified.
+
+Integration events in eShop derive from a [common record](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/EventBus/Events/IntegrationEvent.cs).
 
 ```csharp
 public record IntegrationEvent
@@ -145,7 +162,7 @@ public record IntegrationEvent
 }
 ```
 
-The contract ([`src/EventBus/Abstractions/IEventBus.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/EventBus/Abstractions/IEventBus.cs)):
+The services publish these events through an [`IEventBus`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/EventBus/Abstractions/IEventBus.cs) interface rather than interacting directly with RabbitMQ.
 
 ```csharp
 public interface IEventBus
@@ -154,176 +171,242 @@ public interface IEventBus
 }
 ```
 
-The implementation ([`src/EventBusRabbitMQ/RabbitMQEventBus.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/EventBusRabbitMQ/RabbitMQEventBus.cs)) publishes to a `direct` exchange named `eshop_event_bus`. A direct exchange routes each message to queues by an exact label called a routing key, and here the routing key is the event's type name, so a queue subscribes to the event types it cares about. It also threads OpenTelemetry tracing through, so you can follow one event across services.
+The RabbitMQ implementation can be found in [`src/EventBusRabbitMQ/RabbitMQEventBus.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/EventBusRabbitMQ/RabbitMQEventBus.cs). It publishes messages to a direct exchange called `eshop_event_bus`, using the name of the event type as the routing key.
+
+A direct exchange routes a message to queues that have been bound to it using the corresponding routing key. This allows each service to subscribe to the types of events it is interested in without receiving every event published by the application.
 
 {% raw %}
 ```mermaid
-graph LR
-    Publisher[Any Service] -->|PublishAsync| Exchange{{eshop_event_bus<br/>direct exchange}}
-    Exchange -->|routing key:<br/>OrderStartedIntegrationEvent| Q1[Basket API queue]
-    Exchange -->|routing key:<br/>OrderStatusChangedToAwaitingValidation...| Q2[Catalog API queue]
-    Exchange -->|routing key:<br/>OrderStatusChangedToStockConfirmedIntegrationEvent| Q3[Payment Processor queue]
-    Exchange -->|routing key:<br/>ProductPriceChangedIntegrationEvent| Q4[Webhooks API queue]
+flowchart LR
+    P[Publishing service] --> E{{eshop_event_bus}}
+
+    E -->|OrderStartedIntegrationEvent| B[Basket API queue]
+    E -->|Awaiting validation event| C[Catalog API queue]
+    E -->|Stock confirmed status event| Pay[Payment Processor queue]
+    E -->|ProductPriceChangedIntegrationEvent| W[Webhooks API queue]
 ```
 {% endraw %}
 
----
+The implementation also propagates tracing information through the messages. This allows the activities performed by different services in response to an event to be associated with one another when examining distributed traces.
 
-## 3. Example: placing an order
+## 3. What happens when a customer places an order?
 
-Placing an order is where all three patterns show up at once. The full flow, then a step-by-step walk-through:
+The order-processing workflow is probably the most interesting part of the application from an architectural perspective. It involves several services that maintain their own data and perform different parts of the work required to process an order. The Ordering API coordinates much of this by changing the state of the order and publishing events that the other services respond to.
 
-```mermaid
-sequenceDiagram
-    actor User
-    participant WebApp as Blazor WebApp
-    participant Ordering as Ordering API
-    participant MediatR
-    participant Handler as CreateOrderCommandHandler
-    participant DB as PostgreSQL (orderingdb)
-    participant RMQ as RabbitMQ
-    participant Basket as Basket API
-    participant Catalog as Catalog API
-    participant Payment as Payment Processor
+### Receiving the order
 
-    User->>WebApp: Submit order
-    WebApp->>Ordering: POST /api/orders
-    Ordering->>MediatR: Send(IdentifiedCommand)
-
-    rect rgba(99, 130, 230, 0.12)
-        Note right of MediatR: DB Transaction (atomic)
-        MediatR->>Handler: Handle(CreateOrderCommand)
-        Handler->>DB: Save IntegrationEvent to outbox
-        Handler->>DB: Save Order aggregate
-        Handler->>DB: Dispatch domain events<br/>(create Buyer, etc.)
-        MediatR->>DB: COMMIT
-    end
-
-    MediatR->>RMQ: Publish pending events
-
-    par Async fan-out
-        RMQ-->>Basket: OrderStartedIntegrationEvent
-        Basket->>Basket: Delete basket (clear cart)
-    and
-        RMQ-->>Catalog: OrderStatusChangedToAwaitingValidationIntegrationEvent
-        Catalog->>Catalog: Check stock
-        Catalog->>RMQ: OrderStockConfirmedIntegrationEvent
-    end
-
-    RMQ-->>Ordering: OrderStockConfirmedIntegrationEvent
-    Ordering->>RMQ: OrderStatusChangedToStockConfirmedIntegrationEvent
-    RMQ-->>Payment: OrderStatusChangedToStockConfirmedIntegrationEvent
-    Payment->>RMQ: OrderPaymentSucceededIntegrationEvent
-```
-
-### Step 1: WebApp sends the command (HTTP)
-
-The browser submits the order. The WebApp turns that into an HTTP POST to `Ordering.API /api/orders`. That's Pattern A: a plain synchronous request.
-
-### Step 2: CQRS with MediatR
-
-The endpoint wraps the request in a command object and hands it to MediatR, which routes the message to its registered handler. Sending requests as messages to dedicated handlers like this is the CQRS pattern: the commands that change things and the queries that read things travel separate paths instead of piling into one fat service class.
+When a customer submits an order, the Blazor web application makes an HTTP POST request to the Ordering API. The endpoint constructs a `CreateOrderCommand` containing the information needed to create the order and passes it to MediatR.
 
 ```csharp
-var requestCreateOrder = new IdentifiedCommand<CreateOrderCommand, bool>(command, requestId);
-var commandResult = await services.Mediator.Send(requestCreateOrder);
+var requestCreateOrder =
+    new IdentifiedCommand<CreateOrderCommand, bool>(
+        command,
+        requestId);
+
+var commandResult =
+    await services.Mediator.Send(requestCreateOrder);
 ```
 
-`IdentifiedCommand` is an idempotency wrapper. If the same `requestId` shows up twice, say a flaky network made the browser retry, the duplicate is quietly ignored instead of creating a second order.
+The use of separate commands and queries is an example of Command Query Responsibility Segregation (CQRS). Operations that modify the application's state are represented as commands, while operations that retrieve information can follow a separate path. In eShop, creating an order involves the domain model and its associated business rules, whereas retrieving an order does not necessarily need to go through the same model.
 
-### Step 3: the command handler builds the Order aggregate (DDD)
+MediatR is used to dispatch commands to their corresponding handlers. It also allows common behaviour, such as transaction management, to be implemented separately from the handlers themselves.
 
-`CreateOrderCommandHandler` ([`src/Ordering.API/Application/Commands/CreateOrderCommandHandler.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/Commands/CreateOrderCommandHandler.cs)) builds the order. The `Order` here is a domain-driven-design aggregate: one object that owns a cluster of related data (the order, its line items, the shipping address) and is the only door through which that data can change. That's how the business rules end up enforced in one place rather than scattered across the codebase.
+The `IdentifiedCommand` wrapper is used to prevent the same request from being processed more than once. Suppose the web application submits an order successfully, but the connection is interrupted before it receives a response. It may retry the request without knowing whether the first attempt succeeded. By associating the command with a request identifier, the ordering service can recognise a previously processed request rather than creating another order.
+
+### Creating the order aggregate
+
+The command is eventually handled by [`CreateOrderCommandHandler`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/Commands/CreateOrderCommandHandler.cs), which constructs an `Order` and adds the requested items to it. A shortened version of the implementation is shown below.
 
 ```csharp
-public async Task<bool> Handle(CreateOrderCommand message, CancellationToken cancellationToken)
+public async Task<bool> Handle(
+    CreateOrderCommand message,
+    CancellationToken cancellationToken)
 {
-    // Queue an integration event to tell other services
-    var orderStartedIntegrationEvent = new OrderStartedIntegrationEvent(message.UserId);
-    await _orderingIntegrationEventService.AddAndSaveEventAsync(orderStartedIntegrationEvent);
+    var orderStartedIntegrationEvent =
+        new OrderStartedIntegrationEvent(message.UserId);
 
-    // Create the Order aggregate root (DDD)
+    await _orderingIntegrationEventService
+        .AddAndSaveEventAsync(orderStartedIntegrationEvent);
+
     var address = new Address(message.Street, message.City, ...);
-    var order = new Order(message.UserId, message.UserName, address, ...);
+
+    var order = new Order(
+        message.UserId,
+        message.UserName,
+        address,
+        ...);
 
     foreach (var item in message.OrderItems)
-        order.AddOrderItem(item.ProductId, item.ProductName, ...);
+    {
+        order.AddOrderItem(
+            item.ProductId,
+            item.ProductName,
+            ...);
+    }
 
     _orderRepository.Add(order);
-    return await _orderRepository.UnitOfWork.SaveEntitiesAsync(cancellationToken);
+
+    return await _orderRepository.UnitOfWork
+        .SaveEntitiesAsync(cancellationToken);
 }
 ```
 
-### Step 4: domain events fire inside the same process
+The [`Order`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.Domain/AggregatesModel/OrderAggregate/Order.cs) class is an aggregate root in the terminology used by Domain-Driven Design. An aggregate consists of objects that belong together and whose state needs to remain consistent. An order and its individual line items are an example of this.
 
-When the `Order` is constructed it raises an `OrderStartedDomainEvent` (see the [`Order` aggregate root](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.Domain/AggregatesModel/OrderAggregate/Order.cs)). After `SaveEntitiesAsync()`, MediatR hands these domain events to their handlers, all running inside the same process and the same DB transaction:
+Rather than allowing the command handler to modify the collection of order items directly, the `Order` class provides methods such as `AddOrderItem()`. The rules governing how items can be added to an order can therefore be implemented within the aggregate itself. Other parts of the application interact with the aggregate through these methods instead of having to implement the same rules independently.
 
-- [`ValidateOrAddBuyerAggregateWhenOrderStartedDomainEventHandler`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/DomainEventHandlers/ValidateOrAddBuyerAggregateWhenOrderStartedDomainEventHandler.cs) validates or creates the Buyer
+The repository is responsible for persisting the aggregate, while the unit of work coordinates the changes that need to be saved to the database.
 
-- [`OrderStatusChangedToAwaitingValidationDomainEventHandler`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/DomainEventHandlers/OrderStatusChangedToAwaitingValidationDomainEventHandler.cs) queues an integration event for RabbitMQ via the outbox
+### Domain events
 
-Those are two different things that sound alike. Domain events stay inside one service (same process, same transaction); integration events cross between services (over RabbitMQ).
+Constructing an `Order` also raises an `OrderStartedDomainEvent`. The event is collected by the domain model and later dispatched to its handlers as part of saving the changes.
 
-The outbox is what makes the crossing safe. You want to do two things together: save the order, and tell other services about it. If you saved to the database and then published to RabbitMQ as two separate steps, a crash in between would leave them disagreeing, an order with nobody told, or an announcement of an order that didn't save. So the integration events queued above are written into an outbox table in the same DB transaction as the order. [`TransactionBehavior`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/Behaviors/TransactionBehavior.cs) commits that transaction and only then calls `PublishEventsThroughEventBusAsync(transactionId)` ([`OrderingIntegrationEventService`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/IntegrationEvents/OrderingIntegrationEventService.cs)) to push them to RabbitMQ. An event is never published unless its order was durably saved first.
+One of the handlers, [`ValidateOrAddBuyerAggregateWhenOrderStartedDomainEventHandler`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/DomainEventHandlers/ValidateOrAddBuyerAggregateWhenOrderStartedDomainEventHandler.cs), is responsible for validating or creating the buyer associated with the order. [Another handler](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/DomainEventHandlers/OrderStatusChangedToAwaitingValidationDomainEventHandler.cs) responds when the order moves to the awaiting-validation state and arranges for a corresponding integration event to be published.
 
-### Step 5: integration events fan out across services
+The distinction between domain events and integration events is worth understanding because both are used extensively in the ordering service. A domain event describes something that has happened within the domain model and allows other components of the same service to respond to it. In this implementation, the relevant domain event handlers execute within the database transaction used to save the changes.
 
-`OrderStartedIntegrationEvent` reaches Basket.API over RabbitMQ ([`OrderStartedIntegrationEventHandler.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Basket.API/IntegrationEvents/EventHandling/OrderStartedIntegrationEventHandler.cs)), which clears the cart now that the order exists:
+An integration event, on the other hand, is intended for consumption by other services. It is published through RabbitMQ and may be handled by a service running in a different process or on a different machine. The receiving service performs its own operations independently of the transaction in which the event originated.
+
+### The transactional outbox
+
+There is a problem that arises whenever an operation needs to modify a database and publish a message to an external system. Consider what would happen if the ordering service saved a new order to PostgreSQL and then attempted to publish an event to RabbitMQ.
+
+If the database operation succeeds but the application crashes before publishing the event, the order will exist in the database, but the other services will not have been informed about it. Reversing the order of these operations introduces a different problem. The event might be received by another service even though the order could not be saved.
+
+PostgreSQL and RabbitMQ are separate systems, so an ordinary PostgreSQL transaction cannot make these two operations atomic.
+
+The ordering service addresses this using the transactional outbox pattern. Instead of immediately publishing an integration event to RabbitMQ, it stores the event in a database table. The event is stored as part of the same transaction in which the order is saved, so either both are persisted or neither is.
+
+```mermaid
+sequenceDiagram
+    participant API as Ordering API
+    participant M as MediatR
+    participant H as Command Handler
+    participant DB as PostgreSQL
+    participant R as RabbitMQ
+
+    API->>M: Send command
+    M->>DB: Begin transaction
+    M->>H: Handle command
+    H->>DB: Save integration event
+    H->>DB: Save order and related changes
+    M->>DB: Commit transaction
+    M->>R: Publish pending integration events
+```
+
+The transaction is managed by [`TransactionBehavior`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/Behaviors/TransactionBehavior.cs), which is registered as part of MediatR's processing pipeline. After the database transaction has been committed, it calls `PublishEventsThroughEventBusAsync(transactionId)` to publish the events associated with that transaction.
+
+The implementation of [`OrderingIntegrationEventService`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/IntegrationEvents/OrderingIntegrationEventService.cs) maintains the publication status of these events. An event is marked as being published before the call to RabbitMQ, and its status is subsequently updated to indicate whether the operation succeeded or failed.
+
+This ensures that the ordering service has a durable record of the events it intended to publish. It does not, by itself, guarantee that every event will eventually be delivered or that it will be delivered only once. If the application crashes after committing the database transaction but before publishing the event, some mechanism still needs to discover and publish the outstanding event. Consumers also need to account for the possibility of duplicate delivery.
+
+### Clearing the shopping cart
+
+Once the order has been created and `OrderStartedIntegrationEvent` has been published, the Basket API receives the event through RabbitMQ. [Its handler](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Basket.API/IntegrationEvents/EventHandling/OrderStartedIntegrationEventHandler.cs) is quite small.
 
 ```csharp
 public async Task Handle(OrderStartedIntegrationEvent @event)
 {
-    await repository.DeleteBasketAsync(@event.UserId);  // clear the cart
+    await repository.DeleteBasketAsync(@event.UserId);
 }
 ```
 
-`OrderStatusChangedToAwaitingValidationIntegrationEvent` reaches Catalog.API, which checks stock ([`OrderStatusChangedToAwaitingValidationIntegrationEventHandler.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Catalog.API/IntegrationEvents/EventHandling/OrderStatusChangedToAwaitingValidationIntegrationEventHandler.cs)):
+The ordering service has no knowledge of how the basket is stored or how it is removed. It merely publishes information about the creation of an order. The basket service interprets that information and performs the appropriate operation against Redis.
+
+This also means that the two services do not participate in a common database transaction. There may be a brief period after the order has been created during which the customer's basket still contains the items. The basket is updated when the corresponding event is processed, which is an example of eventual consistency between services.
+
+### Validating stock
+
+The order does not proceed to stock validation immediately after it has been submitted. There is a grace period during which the customer can cancel it. A background worker called [OrderProcessor](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/OrderProcessor/Services/GracePeriodManagerService.cs) is responsible for identifying orders whose grace periods have elapsed and publishing a `GracePeriodConfirmedIntegrationEvent`.
+
+When the ordering service receives this event, it moves the order into the awaiting-validation state and publishes `OrderStatusChangedToAwaitingValidationIntegrationEvent`.
+
+The Catalogue API [subscribes to this event](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Catalog.API/IntegrationEvents/EventHandling/OrderStatusChangedToAwaitingValidationIntegrationEventHandler.cs). It examines the items in the order and determines whether sufficient stock is available for each of them.
 
 ```csharp
 foreach (var orderStockItem in @event.OrderStockItems)
 {
-    var catalogItem = catalogContext.CatalogItems.Find(orderStockItem.ProductId);
-    var hasStock = catalogItem.AvailableStock >= orderStockItem.Units;
-    confirmedOrderStockItems.Add(new ConfirmedOrderStockItem(catalogItem.Id, hasStock));
+    var catalogItem = catalogContext.CatalogItems
+        .Find(orderStockItem.ProductId);
+
+    var hasStock =
+        catalogItem.AvailableStock >= orderStockItem.Units;
+
+    confirmedOrderStockItems.Add(
+        new ConfirmedOrderStockItem(
+            catalogItem.Id,
+            hasStock));
 }
-
-var confirmedIntegrationEvent = confirmedOrderStockItems.Any(c => !c.HasStock)
-    ? new OrderStockRejectedIntegrationEvent(...)
-    : new OrderStockConfirmedIntegrationEvent(...);
 ```
 
-### Step 6: payment and shipping
+Depending on the result, it publishes either `OrderStockRejectedIntegrationEvent` or `OrderStockConfirmedIntegrationEvent`.
 
-`OrderStockConfirmedIntegrationEvent` comes back to Ordering.API, which moves the order to stock-confirmed and publishes `OrderStatusChangedToStockConfirmedIntegrationEvent`. PaymentProcessor subscribes to that one ([`OrderStatusChangedToStockConfirmedIntegrationEventHandler.cs`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/PaymentProcessor/IntegrationEvents/EventHandling/OrderStatusChangedToStockConfirmedIntegrationEventHandler.cs)), takes the payment, and publishes `OrderPaymentSucceededIntegrationEvent` (or `OrderPaymentFailedIntegrationEvent`). Earlier in the flow, the [OrderProcessor](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/OrderProcessor/Services/GracePeriodManagerService.cs) background worker sits out a grace period after the order is submitted (a window for the customer to cancel), then publishes `GracePeriodConfirmedIntegrationEvent`, which moves the order to awaiting-validation and kicks off the stock check above.
+The catalogue service is responsible for determining whether the requested products are available, but it does not modify the order itself. That remains the responsibility of the ordering service, which receives the result and updates the order accordingly.
 
-The `OrderStatusChangedTo*` events are published by Ordering.API as the order's status advances, and they're what the other services subscribe to; the grace period before validation is driven by the OrderProcessor worker. The full chain:
+### Payment and shipping
 
-```text
-OrderStartedIntegrationEvent                            → Basket clears the cart
-OrderStatusChangedToSubmittedIntegrationEvent           → WebApp shows the order as submitted
-GracePeriodConfirmedIntegrationEvent                    → Ordering moves the order to AwaitingValidation
-OrderStatusChangedToAwaitingValidationIntegrationEvent  → Catalog checks stock
-OrderStockConfirmedIntegrationEvent                     → Ordering marks StockConfirmed
-OrderStatusChangedToStockConfirmedIntegrationEvent      → PaymentProcessor charges
-OrderPaymentSucceededIntegrationEvent                   → Ordering marks the order Paid
-OrderStatusChangedToPaidIntegrationEvent                → Webhooks.API, WebApp, and Catalog react
+If the stock is confirmed, the ordering service moves the order into the stock-confirmed state and publishes `OrderStatusChangedToStockConfirmedIntegrationEvent`. The PaymentProcessor [subscribes to this event](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/PaymentProcessor/IntegrationEvents/EventHandling/OrderStatusChangedToStockConfirmedIntegrationEventHandler.cs) and performs the payment operation represented in the reference application.
+
+The result is communicated back to the ordering service through either `OrderPaymentSucceededIntegrationEvent` or `OrderPaymentFailedIntegrationEvent`. When the payment succeeds, the ordering service updates the state of the order and publishes another event describing that change.
+
+The sequence of events for a successful order can be represented as follows.
+
+```mermaid
+sequenceDiagram
+    participant O as Ordering API
+    participant R as RabbitMQ
+    participant B as Basket API
+    participant W as OrderProcessor
+    participant C as Catalog API
+    participant P as Payment Processor
+
+    O->>R: OrderStartedIntegrationEvent
+    R-->>B: OrderStartedIntegrationEvent
+    B->>B: Clear basket
+
+    O->>R: OrderStatusChangedToSubmittedIntegrationEvent
+
+    W->>R: GracePeriodConfirmedIntegrationEvent
+    R-->>O: GracePeriodConfirmedIntegrationEvent
+
+    O->>R: OrderStatusChangedToAwaitingValidationIntegrationEvent
+    R-->>C: Order awaiting validation
+    C->>C: Check available stock
+    C->>R: OrderStockConfirmedIntegrationEvent
+
+    R-->>O: OrderStockConfirmedIntegrationEvent
+    O->>R: OrderStatusChangedToStockConfirmedIntegrationEvent
+
+    R-->>P: Stock confirmed
+    P->>P: Process payment
+    P->>R: OrderPaymentSucceededIntegrationEvent
+
+    R-->>O: OrderPaymentSucceededIntegrationEvent
+    O->>R: OrderStatusChangedToPaidIntegrationEvent
 ```
 
-Shipping is a separate, admin-triggered step. It raises `OrderStatusChangedToShippedIntegrationEvent`, which both Webhooks.API and the WebApp subscribe to, and the WebApp updates the order page in real time.
+Shipping is performed separately through an administrative operation. Once an order is marked as shipped, the ordering service publishes `OrderStatusChangedToShippedIntegrationEvent`, which can be consumed by the Webhooks API and the web application. The web application can then update the customer's order page to reflect its new state.
 
----
+Looking at the entire workflow, we can see that there is no single transaction that encompasses the creation of the order, stock validation, payment and shipping. Each of these operations takes place within the service responsible for it. The ordering service maintains the state of the order, and the integration events allow the other services to participate in the workflow without directly accessing that state.
 
-## 4. Summary of all patterns
+## 4. Architecture patterns at a glance
 
-| Pattern                    | Where                                                                                                                                                     | Why                                                            |
-| :------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------- |
-| Aspire Orchestration       | [AppHost](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/eShop.AppHost/Program.cs)                                     | Automatic infra, service discovery, observability              |
-| CQRS + MediatR             | [Ordering.API](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/Commands)                       | Separate read/write paths, behavior pipelines                  |
-| DDD Aggregates             | [Ordering.Domain](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.Domain/AggregatesModel/OrderAggregate)       | Business rules enforced through aggregate roots                |
-| Domain Events              | [Within Ordering service](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/DomainEventHandlers) | Intra-service coordination (same transaction)                  |
-| Integration Events         | [All services via RabbitMQ](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/EventBusRabbitMQ)                           | Inter-service coordination (async, decoupled)                  |
-| Outbox Pattern             | [IntegrationEventLogEF](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/IntegrationEventLogEF)                          | Event saved in the order's transaction, published after commit |
-| gRPC                       | [Basket.API](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Basket.API/Grpc/BasketService.cs)                          | Binary, low-overhead communication                             |
-| BFF (Backend-for-Frontend) | [Mobile BFF (YARP)](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/eShop.AppHost/Extensions.cs)                        | Tailored API surface for mobile clients                        |
-| Database-per-Service       | All services                                                                                                                                              | Data isolation, independent deployability                      |
-| Idempotent Commands        | [Ordering.API](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Apis/OrdersApi.cs)                          | Safe retries with `IdentifiedCommand`                          |
+The following table provides a reference to the patterns discussed above, along with where they can be found in the source code.
+
+| Pattern              | Location                                                                                                                                                                                                                                                                                              | Purpose                                                               |
+| :------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------- |
+| .NET Aspire          | [`eShop.AppHost`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/eShop.AppHost/Program.cs)                                                                                                                                                                         | Declares services, infrastructure and their dependencies.             |
+| CQRS                 | [`Ordering.API`](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/Commands)                                                                                                                                                                 | Provides separate paths for reading and modifying application state.  |
+| Mediator             | MediatR in [`Ordering.API`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/Behaviors/TransactionBehavior.cs)                                                                                                                              | Dispatches commands and applies common processing behaviour.          |
+| DDD aggregates       | [`Ordering.Domain`](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.Domain/AggregatesModel/OrderAggregate)                                                                                                                                                 | Maintains business rules and consistency within the domain model.     |
+| Repository           | `Ordering.Infrastructure`                                                                                                                                                                                                                                                                             | Provides access to persisted domain aggregates.                       |
+| Unit of work         | `Ordering.Infrastructure`                                                                                                                                                                                                                                                                             | Coordinates related database changes.                                 |
+| Domain events        | `Ordering.Domain` and [`Ordering.API`](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Application/DomainEventHandlers)                                                                                                                                | Coordinates operations within the ordering service.                   |
+| Integration events   | [`EventBusRabbitMQ`](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/EventBusRabbitMQ) and application services                                                                                                                                                     | Communicates changes between independently running services.          |
+| Transactional outbox | [`IntegrationEventLogEF`](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/IntegrationEventLogEF)                                                                                                                                                                    | Stores integration events in the same transaction as business data.   |
+| gRPC                 | [`Basket.API`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Basket.API/Grpc/BasketService.cs)                                                                                                                                                                    | Provides communication through generated clients and binary messages. |
+| Backend for Frontend | [Mobile BFF using YARP](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/eShop.AppHost/Extensions.cs)                                                                                                                                                                | Provides an API surface suited to mobile clients.                     |
+| Database per service | Individual application services                                                                                                                                                                                                                                                                       | Keeps persistence and data ownership within service boundaries.       |
+| Idempotent commands  | [`IdentifiedCommand`](https://github.com/dotnet/eShop/blob/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48/src/Ordering.API/Apis/OrdersApi.cs)                                                                                                                                                               | Prevents previously processed requests from being executed again.     |
+
+The source code referenced in this post is available in the [eShop repository](https://github.com/dotnet/eShop/tree/9b4f9434f46fdc5c1a6e9e936af2868340cdbc48).

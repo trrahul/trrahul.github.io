@@ -8,170 +8,245 @@ tags: []
 mermaid: true
 ---
 
-Open a web page and the browser fires off a pile of requests: the HTML first, then the CSS, the JavaScript, images, fonts, and whatever data the page fetches once it loads. Every one of those is a separate HTTP request. How they all travel over the network is the part that changed between HTTP/1.1 and HTTP/2, and that change is what this post is about.
+When we open a web page, the browser usually makes several HTTP requests to retrieve the resources needed to display it. It may first request an HTML document and, while processing that document, discover references to stylesheets, JavaScript files, images and fonts. The application may also make additional requests to retrieve data after the page has loaded.
 
-In HTTP/1.1, a connection handles one request at a time. The browser sends a request, waits for the entire response to come back, and only then sends the next request on that connection. If a response is slow, everything lined up behind it waits for it to finish. Browsers work around this by opening several connections to the same server at once, usually up to six, so they can have six requests going in parallel. But six is the ceiling, and every new connection pays its own setup cost before it can carry anything.
+One of the more significant differences between HTTP/1.1 and HTTP/2 is the way these requests and their corresponding responses are transmitted over the network. To understand why HTTP/2 handles them differently, it helps to first look at how HTTP/1.1 uses a TCP connection.
+
+## HTTP/1.1 connections
+
+With HTTP/1.1, a client can establish a connection to a server and reuse it for subsequent requests. This avoids having to establish a new TCP connection every time the client needs to retrieve something from the server. However, if the client sends a request and waits for the response before sending another, the time taken by each request affects when the subsequent requests can be made.
+
+HTTP/1.1 supports a mechanism called pipelining, which allows a client to send several requests without waiting for their responses. The server, however, must return the responses in the same order in which it received the requests. If the first request takes a considerable amount of time to process, the server cannot return the responses to the subsequent requests ahead of it, even if they are already available.
+
+Browsers generally avoided pipelining and instead established several connections to the same server. A common limit was six connections per origin, which allowed the browser to retrieve several resources concurrently. Each of these connections could be reused, but establishing them initially required separate TCP handshakes and, when HTTPS was used, separate TLS handshakes.
 
 ```mermaid
 sequenceDiagram
-    participant Client
-    participant Conn1 as Connection 1
-    participant Conn2 as Connection 2
-    participant Server
-    Note over Client, Server: HTTP/1.1, each connection handles one request at a time
-    Client->>Conn1: TCP + TLS handshake
-    Conn1->>Server: GetBasket request
-    Server-->>Conn1: GetBasket response
-    Conn1-->>Client: response delivered
-    Client->>Conn2: TCP + TLS handshake
-    Conn2->>Server: UpdateBasket request
-    Server-->>Conn2: UpdateBasket response
-    Conn2-->>Client: response delivered
+    participant B as Browser
+    participant S as Server
+
+    par Connection 1
+        B->>S: GET /products
+        S-->>B: Product data
+        B->>S: GET /categories
+        S-->>B: Category data
+    and Connection 2
+        B->>S: GET /styles.css
+        S-->>B: Stylesheet
+        B->>S: GET /logo.png
+        S-->>B: Image
+    end
 ```
 
-## What HTTP/2 changed
+Having several connections reduces the effect of a slow response because requests made through the other connections can continue independently. However, the number of requests that can be handled concurrently in this manner depends on the number of connections available to the client.
 
-HTTP/2 keeps one connection but lets it carry many requests at the same time. The trick has a name: multiplexing. It means taking several separate conversations and sending them over a single channel without letting them get tangled.
+## How HTTP/2 uses streams
 
-HTTP/2 pulls this off by chopping each request and each response into small pieces called frames. Every frame is stamped with a number that says which request it belongs to. One request, its response, and all the frames that make them up share the same number, and that numbered group is called a stream.
+HTTP/2 allows several requests and their corresponding responses to be transmitted concurrently over the same connection. This is accomplished by dividing HTTP messages into smaller units called frames. Rather than transmitting the entirety of one response before starting another, the server can transmit a portion of one response, followed by a portion of another.
 
-Because each frame carries its stream number, the connection can interleave frames from many streams, mixing them in whatever order is convenient, and the receiver sorts them back out by number. Stream 1's frames and stream 2's frames ride down the same wire interleaved, and each side rebuilds each request from the frames that share a number.
+Each request and its associated response belong to a logical stream within the connection. Frames carry a stream identifier that allows the receiving side to determine which stream they belong to. Client-initiated streams use odd-numbered identifiers, so the first three requests might be assigned the identifiers 1, 3 and 5.
 
-The payoff is that requests stop blocking each other. A slow response on stream 1 no longer holds up stream 2, because their frames are independent and can arrive in any order. The waiting that HTTP/1.1 forced on you, one response at a time per connection, is gone, and you no longer need six connections to fetch six things at once. One connection does it.
+Suppose the client makes three requests to retrieve a list of products, a list of categories and an image. The server might begin returning the product data, temporarily switch to transmitting the category data, and then continue transmitting the remaining product data. The client uses the stream identifiers to associate each portion of the received data with the appropriate request.
 
-Underneath, the connection is still an ordinary one. HTTP/2 doesn't change the network plumbing. The splitting into frames and streams happens entirely inside the two programs talking to each other, the browser on one end and the server on the other.
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+
+    C->>S: HEADERS (Stream 1, GET /products)
+    C->>S: HEADERS (Stream 3, GET /categories)
+
+    S-->>C: HEADERS (Stream 1)
+    S-->>C: DATA (Stream 1)
+    S-->>C: HEADERS (Stream 3)
+    S-->>C: DATA (Stream 3, END_STREAM)
+    S-->>C: DATA (Stream 1)
+    S-->>C: DATA (Stream 1, END_STREAM)
+```
+
+In this example, the response containing the categories is completed before the response containing the products, even though the request for the products was made first. There is no need for the server to finish transmitting the first response before it can begin transmitting the second.
+
+This is what is meant by multiplexing in HTTP/2. The client and server can maintain several independent HTTP exchanges while transmitting their data over the same TCP connection. There are limits to the number of streams that can be active concurrently, but those limits no longer depend directly on the number of TCP connections established by the client.
 
 {% include diagram.html name="http2-stream-multiplexing"
    alt="HTTP/2 stream multiplexing across one TCP connection"
    caption="Three logical requests share a single TCP connection. The framing layer splits each into HEADERS and DATA frames, tags them with a stream id, and interleaves them on the wire. The server reassembles per-stream by id." %}
 
-```mermaid
-sequenceDiagram
-    participant Client
-    participant Conn as Single connection
-    participant Server
-    Note over Client, Server: HTTP/2, multiple streams interleaved on one connection
-    Client->>Conn: TCP + TLS handshake (once)
-    par Stream 1 and Stream 2
-        Client->>Conn: Stream 1 GetBasket frame
-        Client->>Conn: Stream 2 UpdateBasket frame
-    end
-    Conn->>Server: Stream 1 GetBasket frame
-    Conn->>Server: Stream 2 UpdateBasket frame
-    Server-->>Conn: Stream 1 GetBasket response
-    Server-->>Conn: Stream 2 UpdateBasket response
-    Conn-->>Client: Stream 1 response
-    Conn-->>Client: Stream 2 response
+## Frames and header compression
+
+HTTP/2 uses a binary framing format to represent HTTP messages. A frame contains information about its length, type, flags and the stream to which it belongs. There are several types of frames, some of which carry parts of HTTP messages, while others are used to manage the connection and its streams.
+
+The two types we are primarily concerned with here are `HEADERS` and `DATA`. A `HEADERS` frame begins a compressed block of HTTP fields, which may continue into additional frames if necessary. `DATA` frames carry the contents of the message body.
+
+Unlike HTTP/1.1, HTTP/2 does not represent the beginning of a request as a textual request line such as:
+
+```http
+GET /products HTTP/1.1
 ```
 
-## An example
+Instead, the corresponding information is represented using pseudo-headers. The following is a simplified representation of the decoded headers for an HTTP/2 request.
 
-Say you're building a shopping cart. The web app talks to a cart service constantly: every time someone adds an item, removes one, or opens the cart, that's a request. Over a single HTTP/1.1 connection those requests line up one behind the other. If a user clicks add twice quickly, the second request waits for the first to come back. Opening six connections lets the browser spread requests out, but each fresh connection still pays its setup cost the first time it's used.
+```http
+:method: GET
+:scheme: https
+:authority: example.com
+:path: /products
+accept: application/json
+```
 
-Over HTTP/2, one connection carries both requests at once. The add goes out on stream 1, the remove on stream 2, their frames interleave on the wire, the server handles them in parallel, and the responses come back on the same two streams. To the user the clicks feel instant, because nothing sat waiting on anything else.
+These headers are encoded using a compression format called HPACK. One of the reasons for compressing headers is that successive requests to the same server often contain many of the same fields and values. For example, a browser may repeatedly send the same user agent, accepted content types and language preferences.
 
-If the cart service uses gRPC instead of plain REST, there's a second saving. gRPC runs on HTTP/2 and encodes its messages with Protocol Buffers, a compact binary format, instead of JSON text. A message that would be a few hundred bytes of JSON shrinks to a fraction of that on the wire. So on top of sharing one connection, the messages themselves are smaller.
+HPACK maintains a predefined table of common header fields as well as a dynamic table that can be updated as messages are exchanged. Where an appropriate entry exists, the sender can refer to it by an index rather than transmitting the entire field again. Both sides maintain the information needed to interpret these references. HPACK also supports other forms of encoding, including Huffman coding of strings.
+
+The compression mechanism is described in more detail in [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541.html).
+
+## Where multiplexing happens
+
+It is useful to distinguish between an HTTP/2 stream and the TCP connection over which its frames are transmitted. Although HTTP/2 allows us to have several logical streams, the underlying TCP connection still provides a single ordered sequence of bytes. TCP does not know which of those bytes belong to a particular HTTP request or response.
+
+When a browser communicates with a server using HTTP/2 over TLS, the relationship between the protocols can be represented as follows:
+
+```mermaid
+flowchart TB
+    subgraph Application
+        A["GET /products"]
+        B["GET /categories"]
+        C["GET /image.png"]
+    end
+
+    A --> M["HTTP/2 framing and multiplexing"]
+    B --> M
+    C --> M
+
+    M --> TLS["TLS"]
+    TLS --> TCP["TCP"]
+    TCP --> IP["IP"]
+```
+
+The HTTP/2 implementation converts the outgoing messages into frames and determines the order in which those frames will be transmitted. TLS encrypts the resulting data, and TCP is responsible for delivering it reliably and in order to the other end of the connection. The receiving HTTP/2 implementation then interprets the frames and associates them with their respective streams.
+
+From the perspective of an application built using a framework such as ASP.NET Core, much of this happens without the application having to do anything differently. An HTTP endpoint still receives a request and produces a response. The web server is responsible for representing that response in the format required by the version of HTTP being used.
+
+### Head-of-line blocking
+
+Although HTTP/2 removes the requirement for HTTP responses to be transmitted sequentially, there is still a limitation imposed by TCP.
+
+Suppose a server transmits frames belonging to three different HTTP/2 streams in the following order:
+
+```text
+Stream 1 | Stream 3 | Stream 5 | Stream 1 | Stream 3
+```
+
+If a TCP segment containing some of the data from stream 3 is lost, the receiver may still receive the subsequent segments. However, TCP cannot deliver the later bytes to the receiving application until the missing data has been recovered. This is necessary because TCP provides an ordered sequence of bytes rather than a collection of independently deliverable messages.
+
+Consequently, the HTTP/2 implementation may be unable to continue processing data belonging to streams 1 and 5, even though the missing data belonged to stream 3. This is known as head-of-line blocking at the transport layer.
+
+HTTP/3 addresses this problem by using QUIC instead of TCP. QUIC provides its own streams, which can be delivered independently of one another. If data belonging to one stream is lost, data belonging to another stream can still be delivered to the application without waiting for the missing data to be recovered.
+
+This does not mean that packet loss has no effect on the other streams. They still share network capacity and congestion control, and missing data can still delay subsequent data within the affected stream. What QUIC removes is the requirement to deliver all streams through a single ordered sequence of bytes.
+
+## The cost of establishing connections
+
+Another advantage of using fewer connections is that we can reduce the work involved in establishing them. A conventional TCP connection requires a handshake before data can be exchanged, and when TLS is used, the client and server also need to negotiate the security parameters for the connection.
+
+An ordinary TLS 1.3 handshake generally requires one additional network round trip after the TCP connection has been established. Older versions of TLS and other handshake configurations may have different costs.
+
+If a browser establishes six separate HTTPS connections to a server, each connection requires its own initialisation. HTTP/2 allows the browser to establish a connection and use it for several concurrent requests instead.
+
+It is worth noting that browsers can establish multiple connections in parallel, so six handshakes do not necessarily mean six times the latency. HTTP/1.1 also supports persistent connections, which means that the initial cost can be shared across several requests. The difference is that HTTP/2 allows concurrent exchanges to benefit from the same connection as well.
+
+This becomes particularly useful when the latency between the client and server is high, or when connections would otherwise be established to handle relatively small amounts of data.
+
+### TCP slow start
+
+There is another aspect of connection establishment that I find interesting. Even after a TCP connection has been established, the sender does not necessarily begin transmitting data at the maximum rate supported by the network.
+
+TCP uses a congestion window to control how much unacknowledged data can be transmitted. At the beginning of a connection, the sender has relatively little information about the amount of traffic that the network can accommodate. It therefore starts with a limited congestion window and increases it as acknowledgements arrive.
+
+An initial congestion window of ten TCP segments is common. Assuming a maximum segment size of 1,460 bytes, this corresponds to approximately 14.6 KB of data. During slow start, the congestion window can grow rapidly as the receiver acknowledges the transmitted data.
+
+Under ideal conditions, the growth might look approximately like this:
+
+| Round trip           | Congestion window |
+| :------------------- | ----------------: |
+| Initial transmission |           14.6 KB |
+| After 1 RTT          |           29.2 KB |
+| After 2 RTTs         |           58.4 KB |
+| After 3 RTTs         |          116.8 KB |
+| After 4 RTTs         |          233.6 KB |
+
+On a connection with a round-trip time of 150 milliseconds, four round trips would take approximately 600 milliseconds. The actual growth depends on the congestion control algorithm, acknowledgements, packet loss and other network conditions, but the example illustrates why a newly established connection may take some time to make effective use of the available bandwidth.
+
+When several HTTP/1.1 connections are established, each maintains its own congestion window. An HTTP/2 connection, on the other hand, allows several HTTP streams to make use of the same congestion window. If another request is made over an active connection, it may be able to benefit from capacity that TCP has already established rather than having to begin with a new connection.
+
+This does not necessarily mean that one TCP connection will always achieve greater throughput than several connections. Multiple connections can collectively transmit more data during their initial growth and may behave differently under packet loss. The advantage of HTTP/2 is primarily that it allows concurrent HTTP exchanges to reuse the same transport connection and the resources associated with it.
+
+[RFC 6928](https://www.rfc-editor.org/rfc/rfc6928.html) discusses the reasoning behind increasing TCP's initial congestion window to ten segments.
+
+## Prioritising responses
+
+Once several HTTP exchanges can share a connection, the server has to decide how to distribute the available transmission capacity among them. When loading a web page, for example, a stylesheet required to render the page may be more important than an image that appears further down the page.
+
+The original HTTP/2 specification provided a mechanism through which clients could describe dependencies between streams and assign weights to them. These dependencies formed a tree that the server could use when deciding how to allocate transmission capacity.
+
+In practice, this mechanism proved difficult to implement consistently. Different implementations handled priorities differently, and clients could not reliably depend on servers interpreting their preferences in the intended manner. The revised HTTP/2 specification, [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.3.2), deprecated this priority scheme in 2022.
+
+[RFC 9218](https://www.rfc-editor.org/rfc/rfc9218.html) describes an alternative approach based on a simpler set of priority parameters. A client can indicate the urgency of a response and whether it benefits from being delivered incrementally. These preferences can be expressed through the `Priority` HTTP header, and both HTTP/2 and HTTP/3 provide mechanisms for updating them.
+
+The server is not required to follow these preferences exactly, but they provide information that may help it decide which responses to transmit first when several streams are competing for the same connection.
+
+## Server push and Early Hints
+
+HTTP/2 also introduced a mechanism called server push, which allows a server to initiate the delivery of a resource that the client has not yet requested.
+
+Suppose a browser requests an HTML document that references a stylesheet. Ordinarily, the browser would need to receive enough of the HTML to discover the reference before requesting the stylesheet. With server push, the server could begin transmitting the stylesheet alongside the HTML, potentially saving the time required for a subsequent request.
+
+One difficulty with this approach is that the server may not know whether the browser already has the stylesheet in its cache. If it does, transmitting the stylesheet again would consume bandwidth that could have been used to deliver other resources. There were attempts to improve this through mechanisms that would allow clients to communicate information about their caches, but they did not achieve widespread adoption.
+
+The performance benefits of server push proved difficult to realise consistently, and support for it was [disabled by default in Chrome 106](https://developer.chrome.com/blog/removing-push), despite the mechanism remaining part of the HTTP/2 specification.
+
+An alternative is to use the `103 Early Hints` informational response described in [RFC 8297](https://www.rfc-editor.org/rfc/rfc8297.html). Instead of transmitting the stylesheet itself, the server informs the browser that it is likely to need the resource.
+
+```http
+HTTP/1.1 103 Early Hints
+Link: </styles.css>; rel=preload; as=style
+```
+
+The browser can then determine whether it already has the resource in its cache and request it if necessary. This allows the server to provide information about resources that may be needed before it has finished preparing the final response, while leaving the decision about whether to retrieve those resources with the browser.
+
+Despite the HTTP/1.1 representation used in the example above, Early Hints is not specific to HTTP/1.1 and can also be used with HTTP/2 and HTTP/3.
+
+## HTTP/2 and gRPC
+
+I originally became interested in HTTP/2 multiplexing while looking at how services communicate with one another using gRPC. Consider a shopping-cart service that exposes operations for retrieving the current basket, adding items and removing them. An application communicating with this service may have several requests in progress at the same time.
+
+With conventional gRPC over HTTP/2, each remote procedure call is associated with an HTTP/2 stream. A client can therefore make several concurrent calls over the same connection, and the responses can be returned independently of the order in which the calls were initiated.
 
 ```mermaid
 flowchart LR
-    WebApp[WebApp] -->|Single HTTP/2 connection| GRPC[gRPC channel]
-    GRPC -->|Stream 1 AddItem A| Basket[Basket.API]
-    GRPC -->|Stream 2 AddItem B| Basket
-    GRPC -->|Stream 3 GetBasket| Basket
-    Basket -->|Protobuf binary responses| GRPC
-    GRPC -->|Multiplexed responses| WebApp
+    A["GetBasket"] --> M["HTTP/2 connection"]
+    B["AddItem"] --> M
+    C["RemoveItem"] --> M
+
+    M -->|"Stream 1"| S["Basket service"]
+    M -->|"Stream 3"| S
+    M -->|"Stream 5"| S
 ```
 
-## Where multiplexing sits in the stack
+The ability to transmit these requests concurrently does not establish the order in which the service will execute them. If an `AddItem` request and a `RemoveItem` request modify the same shopping cart, the application still needs to account for the possibility that the operations will be processed in a different order from the one in which they were initiated. HTTP/2 provides the mechanism for transmitting the requests, but the consistency of the shopping cart remains the responsibility of the application.
 
-It helps to see where this one change lives, because almost nothing else moves. Networking is built in layers, each one resting on the one below:
+There is also a distinction worth making between HTTP/2 and Protocol Buffers, which gRPC commonly uses to encode its messages. Protocol Buffers can produce a smaller representation of structured data than JSON because the sender and receiver share a schema, allowing field names to be represented by numeric identifiers. The extent of the reduction depends on the contents of the message.
 
-- IP gets packets from one machine to another.
-- TCP turns those packets into a reliable, in-order stream of bytes, re-sending anything that gets lost.
-- TLS encrypts that byte stream so nobody in the middle can read it.
-- HTTP carries the actual requests and responses on top.
+This is independent of multiplexing. HTTP/2 can carry JSON just as easily as it can carry Protocol Buffers, and an ordinary REST API can benefit from HTTP/2 without using gRPC.
 
-HTTP/2 slips one new layer in between TLS and HTTP: a framing layer that cuts messages into numbered frames and interleaves the streams. That is the whole of multiplexing. Everything above and below it works the way it always did.
+What makes HTTP/2 particularly useful for gRPC is its support for streams that remain open while messages are exchanged. A gRPC method can return a sequence of messages from the server, accept a sequence of messages from the client, or allow both sides to continue sending messages within the same call.
 
-```mermaid
-flowchart LR
-    subgraph HTTP1[HTTP/1.1]
-        direction TB
-        A1[GET /basket] --> T1[TCP conn 1]
-        A2[PUT /items] --> T2[TCP conn 2]
-        A3[POST /checkout] --> T3[TCP conn 3]
-        T1 --> N1[IP]
-        T2 --> N1
-        T3 --> N1
-    end
-    subgraph HTTP2[HTTP/2]
-        direction TB
-        B1[GET /basket] --> MUX[framing layer streams 1, 2, 3]
-        B2[PUT /items] --> MUX
-        B3[POST /checkout] --> MUX
-        MUX --> T4[one TCP connection]
-        T4 --> N2[IP]
-    end
-```
+Since the call occupies its own HTTP/2 stream, other calls can continue using the connection while this exchange takes place. A service can, for example, maintain a long-running subscription that delivers updates to a client while the same client continues making ordinary request-response calls.
 
-### TCP still sees a single stream of bytes
+The different forms of streaming are described in the [gRPC core concepts guide](https://grpc.io/docs/what-is-grpc/core-concepts/).
 
-TCP has no idea HTTP/2 streams exist. It does the one job it always did: deliver a reliable, in-order stream of bytes from one end to the other. It can't tell whether those bytes are an HTTP/1.1 request, a pile of interleaved HTTP/2 frames, or a file download, and it doesn't need to. That is why HTTP/2 could roll out without any changes to operating systems or network hardware. The kernel's TCP code is untouched.
+---
 
-The catch is that TCP's promise of in-order delivery covers the whole byte stream as one unit. If a single packet goes missing, TCP holds back every byte that arrived after it until the lost packet is re-sent and slotted into place. Now suppose those held-back bytes belonged to three different HTTP/2 streams. All three stall, even though only one of them was actually waiting on the missing data. This is head-of-line blocking, and HTTP/2 doesn't remove it; it just moved it down from the HTTP layer to the TCP layer. HTTP/3 finally removes it by dropping TCP for a newer transport called QUIC that understands streams itself, but that is its own subject.
+The distinction that I find most useful when trying to understand HTTP/2 is the one between a connection and a stream. HTTP/1.1 primarily achieves concurrency by establishing multiple connections, whereas HTTP/2 provides concurrency within a connection through its framing mechanism. HTTP/3 extends this further by making independent streams part of the underlying transport protocol.
 
-### One TLS handshake instead of six
-
-Before any encrypted data flows, the two sides do a TLS handshake to agree on keys. That handshake costs a round trip or two no matter how much data follows it, whether that is one request or a million. HTTP/1.1 with six connections does six handshakes. HTTP/2 with one connection does one. On a slow, high-latency link where each round trip costs tens or hundreds of milliseconds, doing that work once instead of six times is a real difference.
-
-### The framing layer is the actual new thing
-
-Everything above hangs on one addition: the framing layer that sits above TLS. It breaks every message into frames. A HEADERS frame carries the request line and the headers; a DATA frame carries the body. Each frame records its stream number, its length, and its type. The sending side interleaves frames from different streams onto the connection, and the receiving side reassembles them. This is the piece HTTP/2 added, and the rest of multiplexing falls out of it.
-
-The framing layer also squeezes the headers with a scheme called HPACK. It keeps a small running table of the headers it has already seen on the connection, so a header like `:method` or a long `user-agent` string gets sent in full once and then referred to by a short code afterward, instead of repeating on every single request.
-
-### The application doesn't notice any of this
-
-A REST handler still receives a request and writes a response. A gRPC service still implements its methods. Neither one knows or cares that its requests and responses are now riding on interleaved streams over a shared connection. That is the point of building things in layers: the layer underneath can change completely as long as the contract above it stays the same.
-
-The one choice the application does make is how to encode the body. JSON is text and Protocol Buffers is binary, so the same data is shorter over the wire as Protocol Buffers. The framing layer underneath carries either one without caring which, and gRPC builds on Protocol Buffers to add generated code and typed method signatures.
-
-## When it actually helps
-
-The benefit is largest wherever the same client talks to the same server a lot, because the per-request overhead drops close to zero once the connection is warm. A backend-for-frontend API serving a chatty single-page app fits this well. So does a mesh of microservices where one service calls several others to assemble a result.
-
-Anything that was paying a lot of TLS handshake cost benefits too. Mobile clients on cellular networks, where round trips are slow, see the biggest improvement.
-
-gRPC requires HTTP/2 outright, and in return it can stream messages in both directions over one connection: the server pushing a sequence of messages down, the client pushing a sequence up, or both at the same time. Those patterns are awkward to build on HTTP/1.1 and natural on HTTP/2, because the connection was made from the start to carry several long-running exchanges at once.
-
-## Why a fresh connection starts slow
-
-Saving handshakes isn't the only reason one connection beats six. There is a subtler cost in how TCP ramps up.
-
-A brand-new TCP connection doesn't send at full speed. The sender starts cautiously, putting only about 14 KB of data on the wire before it pauses to hear that the data arrived. Each acknowledgement that comes back lets it send a little more, and during this warm-up the allowance roughly doubles every round trip. The warm-up is called slow start, and the running allowance, how much data the sender may have in flight at once, is the congestion window.
-
-So a cold connection is slow until it has warmed up. On a fast local network you would never notice. On a link with a 150 ms round trip, like a phone reaching a server on another continent, climbing to full speed takes several round trips, and that can add up to seconds.
-
-HTTP/1.1 opens six connections, so it runs that warm-up six separate times, and the six connections then compete with each other for the same limited bandwidth. HTTP/2 opens one. It warms up once, and from then on the full window is shared across every stream on it. If the connection was used recently it is already warm, so the next burst of requests leaves at full speed right away.
-
-## The priority system nobody could agree on
-
-HTTP/2 shipped with a way for the client to hint which responses mattered most. A client could assign weights to streams and declare that one stream depended on another, building a tree the server could use to decide what to send first. The point was to get the parts a page needs to render ahead of the rest.
-
-It was a sensible idea that fell apart in practice. Different servers read the tree differently, equipment in the middle of the network ignored or mangled the hints, and the spec was vague enough that no two implementations ever really agreed. [RFC 9113, Section 5.3.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.3.2) deprecated the whole scheme in 2022.
-
-[RFC 9218](https://www.rfc-editor.org/rfc/rfc9218.html) defines the replacement: a simpler priority scheme based on an urgency value sent as an HTTP header. It is easier to get right, and it works for HTTP/3 too.
-
-## Server push, and why it didn't last
-
-HTTP/2 also let a server send a resource to the client before the client asked for it. The idea was to push, say, a stylesheet alongside the HTML that references it, instead of waiting for the browser to come back and request it in a second round trip.
-
-The problem was the cache. The server has no reliable way to know what the client already has stored, so it can't tell whether it is saving a round trip or wasting bandwidth pushing something the browser will throw away. The extension meant to fix that, Cache-Digest, never shipped. Most servers turn push off by default now.
-
-The approach that stuck is early hints, an HTTP 103 response defined in [RFC 8297](https://www.rfc-editor.org/rfc/rfc8297.html). The server sends a quick 103 carrying `Link: rel=preload` headers, which tell the browser to start fetching sub-resources early. The browser still decides what to fetch, so the cache problem disappears, and it needs no protocol-level machinery.
-
-## Why gRPC fits HTTP/2 so well
-
-gRPC is where HTTP/2 stops feeling like a browser optimization and starts looking like a general transport for services talking to each other. Each remote call gets its own stream, so a single process can keep dozens of calls in flight over one connection instead of opening a pile of sockets. In service-to-service traffic, where a process might always have many calls running, that matters a lot.
-
-Plain request-response calls just get lower overhead. The real win is the streaming modes: a server sending a stream of messages back, a client sending a stream up, or a two-way stream where both happen at once. Those patterns are awkward on HTTP/1.1 and natural on HTTP/2, because the connection was designed from the start to carry several long-running exchanges at the same time. The [gRPC core concepts guide](https://grpc.io/docs/what-is-grpc/core-concepts/) goes into them.
+Looking at these protocols in terms of where they provide concurrency also helps explain why HTTP/2 can allow a server to return responses independently while still being affected by packet loss elsewhere on the same TCP connection. Much of the motivation for HTTP/3 becomes easier to understand once we recognise that limitation.

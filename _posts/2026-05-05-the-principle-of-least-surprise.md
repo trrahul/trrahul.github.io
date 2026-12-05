@@ -7,43 +7,70 @@ categories: [Design]
 tags: []
 ---
 
-When a tool behaves the way you expect, you stop noticing it. You reach for the thing, it does the thing, and your attention stays on the work. When it doesn't, the opposite happens: you stop trusting it, and you start second-guessing everything else it might do. That is the whole idea behind the Principle of Least Surprise, sometimes called the Principle of Least Astonishment. A system should behave the way the people using it already expect it to.
+When we use a piece of software for the first time, we already have some expectations about how it should behave. These expectations come from our experience with other applications, our understanding of the task we are trying to accomplish, and sometimes from conventions that have existed for decades. We rarely give much thought to these expectations until we encounter something that behaves differently.
 
-In practice it asks four things of a design: that it match the mental model people already carry, that similar actions give similar results, that changes in state stay predictable, and that edge cases get handled by some logic rather than by whatever the implementation happened to do.
+The principle of least surprise, also known as the principle of least astonishment, suggests that a system should behave in a way that is consistent with what its users reasonably expect. This does not necessarily mean that every operation should be immediately intuitive to someone who has never used the system before. It means that once a person has developed an understanding of how the system works, they should be able to apply that understanding to other parts of it without frequently encountering exceptions.
 
-## Where it works well
+## Expectations and conventions
 
-The good examples all share one move: the system serves what you meant, and hides its own bookkeeping while doing it.
+A simple example of this is the use of `Ctrl+Z` to undo a change. Someone opening an unfamiliar text editor for the first time can reasonably expect this keyboard shortcut to undo their last edit. They do not need to read the documentation or examine the application's menus because they have already learned this behaviour from using other editors.
 
-On Unix, if one program has a file open and another program deletes it, the first program keeps reading and writing without a hitch. The name vanishes from the directory, but the actual data sticks around until nobody is using it anymore. That works because Unix treats the filename as a label pointing at the data, not the data itself, so deleting the label doesn't pull the floor out from under a running program.
+There are similar expectations surrounding the way applications handle unsaved changes. When I close a document, I generally intend to stop working on it, not necessarily to discard the changes I have made. An editor that asks whether I want to save those changes recognises the distinction between the two intentions. An editor that immediately discards them interprets my request more literally, but in doing so makes an assumption that could result in the loss of several hours of work.
 
-`Ctrl+Z` (or `Cmd+Z`) undoes your last change in just about every editor there is. You never have to relearn it for each app. It does one obvious thing, the same way, everywhere.
+I have encountered a similar problem with web applications. Sometimes, after spending a considerable amount of time writing something into a text field, I accidentally navigate away from the page. When I return, the contents of the field are gone. Although the browser has correctly performed the navigation I requested, I did not expect navigation to result in the loss of what I had written. Preserving a draft or warning me before leaving the page would have been more consistent with that expectation.
 
-Close a document with unsaved changes and a well-behaved editor stops to ask whether you want to save first. It knows that closing a window and throwing away your work are two different things, even when one can lead to the other.
+Another example is a form that clears all its fields when the server rejects a submission because one of them contains an invalid value. From the perspective of the implementation, the submission has failed and the server has returned a new form. From the perspective of the person filling it out, however, there was only one mistake to correct. There is no apparent reason to enter all the other information again.
 
-In a browser or web app that behaves, the Back button takes you to the page you just came from, usually near the same spot on it. It keeps one simple promise: back means back.
+In each of these cases, the surprising behaviour arises partly because the system interprets an operation in terms of its own implementation rather than what the person performing the operation is trying to accomplish.
 
-`mkdir -p logs/2026/may` reads as "make sure this whole path exists." The `-p` tells it to create any missing folders along the way and not to complain about the ones that already exist. You said what end state you wanted, and you got it, without having to walk the system through every step.
+## Differences between systems
 
-In most strongly typed languages, `2 + 2` is `4`, and `+` means the same thing every time you use it. The operator doesn't quietly change its mind partway through an expression.
+An interesting example of this principle can be found in the way Unix and Windows handle open files.
 
-## Where it breaks down
+On Unix-like systems, if a program has a file open and another program removes its directory entry, the first program can continue reading from and writing to the file. This is possible because the name of a file and the file itself are distinct. Removing the name does not immediately remove the underlying file while a process still holds an open reference to it. Once the remaining references are released, and provided there are no other links to the file, its storage can be reclaimed.
 
-The bad examples fail the same way: they make you care about a detail the system should have swallowed on your behalf.
+On Windows, attempting to delete an open file can fail, depending on how the other application opened it and which sharing permissions it specified. This sometimes leads to situations where a person trying to delete a file must first find out which application is using it, even though that application may not have any visible indication that it still has the file open.
 
-In JavaScript, `"2" + 2` is `"22"`. The `+` quietly switches from adding numbers to gluing strings together, based on types you may not have meant to mix. It's perfectly consistent with JavaScript's own rules; it just isn't consistent with what anyone expects `+` to do.
+I find the Unix behaviour more convenient in this particular situation because the two operations can proceed independently. The program using the file can finish its work, while the person removing it no longer has to concern themselves with which processes might be using it.
 
-On Windows, deleting a file can fail because some other program still has it open. You asked to get rid of a file. The system answers with a locking detail you never asked about and usually can't even see, and now the file is your problem to chase down. This is the same situation Unix quietly absorbs.
+There are reasonable arguments for the Windows behaviour as well. Someone might prefer to be prevented from deleting a file that is still being modified by another program. This illustrates one of the difficulties with applying the principle of least surprise: people who have developed different expectations about the same operation may find different behaviours surprising.
 
-A program that quits without asking about unsaved changes has decided, on your behalf, that you wanted to throw the work away. Almost nobody means that. Close the window, yes; erase the session, no.
+Another example I like from Unix is the `-p` option of `mkdir`.
 
-Plenty of web apps treat Back as leave-and-forget. You type out a long comment, brush the Back gesture by accident, and the draft is gone. A move that was supposed to be navigation turned into data loss.
+```bash
+mkdir -p logs/2026/may
+```
 
-An update that reboots the machine without really asking means you can walk back to your desk and find everything you had open gone. The system put its own maintenance schedule ahead of whatever you were in the middle of.
+This command creates any missing directories along the specified path. If some or all of those directories already exist, it does not report an error merely because they exist. This is useful because, in many situations, what we want is for a particular directory to exist by the time the command finishes. Whether it was created during this invocation or was already present is of little concern to us. We can describe the result we want without having to inspect the filesystem and determine which individual directories need to be created.
 
-You submit a form with one field missing and get the whole page back with every other field wiped clean. One small mistake, and the software punishes you by erasing the ten things you got right.
+## Programming languages
 
-## Why it matters in system design
+The principle applies to programming language design as well. When we learn the behaviour of an operator or a language construct, we tend to form a general understanding of it and apply that understanding when reading other pieces of code.
 
-Surprising behavior increases cognitive load. When a system does something you didn't expect, you have to stop, work out what just happened, and decide whether to trust the result, and none of that is the work you sat down to do. Worse, surprises add up. Once a tool has caught me out three times, I get wary of everything it does and start double-checking things I should be able to take for granted. That wariness is friction, and friction compounds: a little of it on every action adds up to a tool nobody quite trusts.
+Consider the following expressions in JavaScript:
 
+```javascript
+2 + 2       // 4
+"2" + 2     // "22"
+"2" - 2     // 0
+```
+
+All three results follow the rules of JavaScript. The addition operator performs string concatenation when one of its operands is a string, whereas the subtraction operator attempts to convert its operands to numeric values.
+
+What makes this behaviour potentially surprising is that the language applies different rules to the same pair of operand types depending on which arithmetic operator is used. A programmer who knows how the second expression behaves might reasonably expect a similar conversion to take place in the third, but that is not what happens.
+
+A language can be internally consistent while still being difficult to predict for someone whose expectations come from another language or from a more general understanding of arithmetic. Consistency with the specification is important, but it is not the only kind of consistency that matters when designing a programming language.
+
+This does not mean that implicit conversions or operator overloading are necessarily undesirable. Both can make programs easier to write and understand. Their usefulness depends partly on whether a programmer can establish a reasonably accurate understanding of when they occur and what they do.
+
+## Why it matters
+
+When software behaves unexpectedly, we have to spend some time understanding what happened before we can return to what we were doing. In isolation, this may only take a few seconds. The more significant problem is that repeated experiences of this kind can change the way we interact with the software.
+
+If an editor has lost my work on several occasions, I may develop a habit of manually saving the document before doing anything that could potentially close it. If a web application has previously cleared a form I was filling out, I may copy its contents somewhere else before submitting it. These precautions are not particularly difficult, but they are additional work that would have been unnecessary if I could reasonably rely on the application to behave as expected.
+
+The same thing happens when working with a programming language or a library. If similar operations have subtly different semantics, I may have to consult the documentation each time I encounter one of them instead of relying on what I have already learned. My understanding of one part of the system becomes less useful when working with another.
+
+I think this is one of the more important aspects of the principle of least surprise. A well-designed system allows us to accumulate knowledge about how it works and gradually become more comfortable using it. Once we understand a few of its conventions, we can often work out how an unfamiliar part of the system behaves without having to learn it independently.
+
+The less attention we need to devote to understanding the behaviour of the tool, the more attention we can devote to the work for which we are using it.
