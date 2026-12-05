@@ -2,11 +2,9 @@
 # Edit the copy here without touching the layout.
 profile:
   name: Rahul
-  tagline: Drawn to how machines work, and why people do.
   # Literal block: the line break is intentional and rendered via newline_to_br.
   blurb: |-
-    I'm a software engineer. I like to know how things work and build stuff.
-    When I'm not coding, I read science, philosophy, and plenty of sci-fi and 40k.
+    A collection of notes on software, books and other things I find interesting.
   links:
     - label: GitHub
       url: https://github.com/trrahul
