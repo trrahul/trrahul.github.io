@@ -7,28 +7,28 @@ categories: [Programming]
 tags: [ai, coding-agents, python, sympy, testing]
 ---
 
-I have been working with coding agents on several open-source repositories over the past few months. Some of the more interesting experiences have been with problems that appeared fairly straightforward at first but turned out to be more involved once I started looking at the implementations.
-
-One such problem was in SymPy.
+Over the past few months, I have been working with coding agents on several open-source repositories. In some cases, I worked with two agents on the same problem and compared their implementations before deciding which one to continue with. I wanted to write about a few of these experiences, starting with a problem in SymPy that took several iterations to understand and resolve.
 
 ## SymPy
 
-[SymPy](https://github.com/sympy/sympy) is a Python library for symbolic mathematics. It has a function called `lambdify` which takes a symbolic mathematical expression and converts it into a callable function.
-
-For example:
+[SymPy](https://github.com/sympy/sympy) is a Python library for symbolic mathematics. Among other things, it provides a function called `lambdify`, which converts a symbolic mathematical expression into a callable function. We can use it, for example, to construct a Python function from an expression involving trigonometric functions.
 
 ```python
 from sympy import symbols, sin, lambdify
 
-x = symbols("x")
+x = symbols("x", real=True)
 expr = sin(x) + sin(x)**2
 
 f = lambdify(x, expr, modules="math")
 ```
 
-Calling `f(2)` evaluates the expression using functions from Python's `math` module.
+Calling `f(2)` evaluates the expression using Python's `math` module. Since the expression contains two occurrences of `sin(x)`, we can avoid calculating it twice by enabling common subexpression elimination (CSE). This is an optional optimisation in `lambdify` which extracts common expressions into temporary variables.
 
-There is an optional argument called `cse` which enables common subexpression elimination. In the expression above, `sin(x)` appears twice. With CSE enabled, SymPy can generate a function that calculates `sin(x)` once and uses the result in both places.
+```python
+f = lambdify(x, expr, modules="math", cse=True)
+```
+
+The resulting function would look something like this:
 
 ```python
 def _lambdifygenerated(x):
@@ -36,7 +36,7 @@ def _lambdifygenerated(x):
     return x0**2 + x0
 ```
 
-The problem we were dealing with concerned the use of this optimisation with `Piecewise` expressions.
+The problem I was looking at concerned expressions that contain conditions. SymPy allows us to represent these using `Piecewise`, where each expression is associated with a condition under which it should be evaluated.
 
 ```python
 from sympy import Piecewise, Eq
@@ -47,9 +47,7 @@ expr = Piecewise(
 )
 ```
 
-A `Piecewise` expression consists of a series of expressions and their corresponding conditions. In this case, we want the function to return 1 when `x` is zero and evaluate `sin(x) / x` otherwise.
-
-Suppose we want to generate a function that returns both the value of this function and its derivative. Since both expressions contain sin(x) and 1/x, enabling CSE allows SymPy to extract these into temporary variables.
+Here we have defined a function that returns 1 at zero and evaluates `sin(x) / x` everywhere else. Suppose we want to generate a function that returns both the value of this expression and its derivative, using the appropriate values of 1 and 0 at zero. Since both expressions contain `sin(x)` and `1/x`, enabling CSE can move these calculations into temporary variables at the beginning of the generated function.
 
 The generated code was essentially equivalent to the following:
 
@@ -64,17 +62,15 @@ def f(x):
     ]
 ```
 
-Calling this function with zero raises a `ZeroDivisionError`. The division would not have occurred had `1/x` remained inside the conditional expression.
+Calling this function with zero results in a `ZeroDivisionError` because the division is performed before the condition is evaluated. The call to `sin(x)` is also unnecessary at zero, since neither of the results depends on it in that case.
 
-There is another problem here. Even though calling `sin(0)` does not cause an exception, there is no reason to call it. Both the value and the derivative are already known at zero.
+We could avoid this problem by preventing CSE from extracting expressions that occur within conditional branches, but doing so would defeat the purpose of enabling the optimisation. For non-zero values of `x`, we still want both expressions to use the same calculated value of `sin(x)`.
 
-We could prevent CSE from extracting expressions that occur inside conditional branches, but we would then lose the benefit of the optimisation. For non-zero values of `x`, the function would calculate `sin(x)` twice.
+To check that the optimisation continued to work, the regression test used a wrapper around `math.sin` to count the number of times it was called. At zero, the generated function should return `[1, 0]` without calling `sin`. At `math.pi`, it should calculate both results while calling `sin` only once.
 
-The regression test therefore needed to check more than the numerical results. A wrapper around `math.sin` was used to count the number of times it was called. At zero, the function was expected to return `[1, 0]` without calling `sin`. At `math.pi`, it was expected to calculate both results with a single call.
+### Comparing the implementations
 
-### The two implementations
-
-One of the agents implemented the fix by deferring the evaluation of the temporary variables. The function it generated looked like this, which I have reformatted slightly for readability:
+One of the agents solved the problem by delaying the evaluation of the temporary variables until their values were needed. The following is the function it generated, which I have reformatted slightly for readability.
 
 ```python
 def _lambdifygenerated(x):
@@ -96,19 +92,15 @@ def _lambdifygenerated(x):
     ]
 ```
 
-The use of assignment expressions allows the function to calculate a value when it is first needed and store it for subsequent use. If neither branch needs the value, the variable remains `None`.
+The variables `x1` and `x2` are initially set to `None`. When an expression needs the value of either variable, it checks whether that value has already been calculated. If it hasn't, the assignment expression calculates and stores it. At zero, neither variable is used, so neither calculation takes place.
 
-Another agent generated a function using ordinary if and else statements, which was considerably easier to read. However, its implementation involved changing 474 lines in lambdify.py, whereas the first implementation changed 106.
+The other agent generated code using ordinary `if` and `else` statements, which made the resulting function much easier to read. However, there was a considerable difference in the amount of code needed to produce these functions. The first implementation changed 106 lines in `lambdify.py`, while the second changed 474.
 
-What makes this comparison interesting is that we are dealing with two different pieces of code: the code generator and the code that it generates.
-
-The generated function is ordinarily executed by Python rather than read or maintained by a developer. Its readability can certainly be useful when debugging, but I was not convinced that it justified a considerably larger change to the generator in this particular case.
-
-Both implementations worked, and I continued with the smaller one.
+Normally, I would prefer the more readable function, but in this case the function is generated by SymPy and is not something a developer would ordinarily have to maintain. The code that generates it, on the other hand, will have to be maintained. Unless the larger implementation provided some additional benefit beyond the readability of the generated function, I saw little reason to prefer it. Both implementations worked for the cases we had tested, and I continued with the smaller one.
 
 ### Other conditional expressions
 
-I wanted to see how the implementation behaved when a common subexpression appeared in both a condition and its corresponding result.
+I was also interested in what would happen if a common subexpression appeared in a condition as well as in one of the expressions associated with it.
 
 ```python
 from sympy import log
@@ -120,17 +112,11 @@ expr = Piecewise(
 )
 ```
 
-Here, `log(x)` occurs in both a condition and an expression.
+When `x` is negative, this function should return 7 without evaluating `log(x)`. When `x` is greater than `e`, it has to calculate `log(x)` to determine whether the second condition is satisfied. Since it isn't, the function proceeds to the last expression, where it needs the value of `log(x)` again.
 
-When `x` is negative, the function should return 7 without evaluating the logarithm. When `x` is equal to `math.exp(2)`, it needs to evaluate the logarithm to determine whether the second condition is true. Since the condition is false, the function eventually returns the value of the logarithm.
+I wanted to make sure that the value calculated while evaluating the condition was reused in the last expression. I also asked for a test involving nested `Piecewise` expressions, where the evaluation of `log(y)` depended on both `x` and `y` being positive. The existing implementation handled both cases without any further changes to `lambdify.py`.
 
-There is no need to calculate it again because its value is already available from evaluating the condition.
-
-I also asked for a test involving nested `Piecewise` expressions, where the calculation of `log(y)` depended on both `x` and `y` being positive.
-
-Both tests passed against the implementation from the previous turn. The agent did not have to modify the generator and only added the tests.
-
-A subsequent case involving `And` and `Or` was more interesting.
+The same was not true of boolean expressions. Consider the following pair of expressions, which contain a common comparison involving `log(x)`.
 
 ```python
 from sympy import And, Or
@@ -141,33 +127,25 @@ checks = (
 )
 ```
 
-Without CSE, the scalar Python function generated for these expressions checks the value of `x` before attempting to evaluate the logarithm.
+Without CSE, the scalar Python code generated for these expressions evaluates the comparison involving `x` before evaluating the logarithm. Since Python's `and` and `or` operators use short-circuit evaluation, neither expression needs to evaluate `log(x)` when `x` is negative.
 
-For the first expression, Python does not need to evaluate the second operand if the first is false. Similarly, for the second expression, it does not need to evaluate the second operand if the first is true. Both expressions can therefore be evaluated at negative values of `x` without causing an exception.
+Enabling CSE causes the comparison `log(x) > 0` to be extracted into a temporary variable. Although the earlier fix provided a way to delay the evaluation of such variables, SymPy's printer also sorts the operands of `And` and `Or` using a function called `default_sort_key`. Replacing one of the operands with a symbol changes where it appears in the sorted order.
 
-With CSE enabled, however, the shared expression `log(x) > 0` is replaced with a temporary variable.
+A condition that would otherwise have been generated as:
 
-Initially, this appeared to be another instance of the problem we had already fixed. We were evaluating an expression before establishing whether its value was needed.
+```python
+(x > 0) and (log(x) > 0)
+```
 
-But there was a second problem.
-
-SymPy's printer sorts the operands of `And` and `Or` using `default_sort_key`. Replacing an expression with a symbol changes how it is sorted. As a result, the generated condition could end up looking like this:
+could now be generated as:
 
 ```python
 x0 and (x > 0)
 ```
 
-Rather than:
+Even if the value of `x0` is calculated only when it is needed, it is now needed before the comparison involving `x`. The previous fix could not prevent the logarithm from being evaluated for negative values.
 
-```python
-(x > 0) and x0
-```
-
-Even if we defer the evaluation of `x0`, as we did in the previous implementation, Python would still attempt to evaluate the logarithm before checking whether `x` is positive.
-
-The implementation had to be extended so that the operands were sorted according to the original expressions rather than the temporary symbols that had replaced them.
-
-After the change, one of the generated functions looked like this:
+The implementation was extended so that the printer could sort the operands according to the original expressions rather than the temporary symbols introduced by CSE. After this change, the generated function looked like the following:
 
 ```python
 def _lambdifygenerated(x):
@@ -185,33 +163,27 @@ def _lambdifygenerated(x):
     )
 ```
 
-The regression tests checked both the results and the number of times `log` was called.
+The results and the number of calls to `log` were as follows:
 
-| Input | Expected result  | Without CSE | With the fix |
-| :---- | :--------------- | ----------: | -----------: |
-| `-1`  | `(False, True)`  |     0 calls |      0 calls |
-| `0.5` | `(False, False)` |     2 calls |       1 call |
-| `2`   | `(True, True)`   |     2 calls |       1 call |
+| Input | Result | Calls without CSE | Calls with CSE after the fix |
+|---|---|---:|---:|
+| `-1` | `(False, True)` | 0 | 0 |
+| `0.5` | `(False, False)` | 2 | 1 |
+| `2` | `(True, True)` | 2 | 1 |
 
-It is worth mentioning that this does not mean we can now write the operands of a symbolic boolean expression in whichever order we want and expect SymPy to preserve that order. The printer could reorder them even before these changes were made. What we wanted was for enabling CSE to preserve the evaluation order that the generated function would otherwise have had.
+This does not mean that SymPy now evaluates boolean operands in the order in which we write them. The printer could reorder operands before any of these changes were made, and there are expressions for which an invalid logarithm would be evaluated even with CSE disabled. The intention was to preserve the evaluation order of the code that SymPy would have generated without the optimisation, rather than change the existing behaviour of the printer.
 
-### Testing the wrong version of SymPy
+### Testing the implementation
 
-There was an incident during the investigation of the original bug that is worth mentioning.
+While investigating the original bug, one of the agents wrote a Python script in `/tmp` and executed it from the SymPy repository. It assumed that the script would import SymPy from the current working directory. However, Python puts the directory containing the script at the beginning of its module search path, and in this environment the script ended up importing the copy of SymPy installed through pip in `/usr/local/lib/python3.12/dist-packages`.
 
-One of the agents placed a Python script in `/tmp` to reproduce the problem. It then executed the script from the SymPy repository.
+The agent noticed this later and repeated the experiment against the unmodified checkout. The same exception occurred, so its original diagnosis was correct. In a similar situation where the installed version and the local checkout behaved differently, it could have spent a considerable amount of time investigating a problem that did not exist in the code it was supposed to be modifying.
 
-What the agent had overlooked was that Python puts the directory containing the script at the beginning of its module search path. The script therefore imported the pip-installed version of SymPy from `/usr/local/lib/python3.12/dist-packages` rather than the checkout it was supposed to be investigating.
-
-The agent noticed this in a subsequent turn and repeated the experiment against the unmodified checkout. Fortunately, the same exception occurred and the original diagnosis was correct.
-
-There was a similar issue when one of the agents reported testing the implementation with the default numerical backend. Looking at the script it had executed, it had actually passed `["math", "mpmath", "sympy"]` as the `modules` argument. This is an explicit list of modules and is not necessarily what SymPy selects when the argument is omitted.
-
-Since the problem involved differences in how expressions were evaluated by different backends, I asked the agent to report the exact `modules` arguments used in its experiments.
+There was also some confusion regarding which backends had been tested. One of the agents reported testing the `math`, `mpmath`, `cmath` and default backends, but the script it had executed passed `["math", "mpmath", "sympy"]` as its last value for the `modules` argument. Omitting the argument entirely allows SymPy to select a backend depending on which libraries are installed. Since the way conditional expressions are evaluated differs between scalar and array-oriented backends, I asked the agent to report the actual arguments it had used rather than describe them collectively.
 
 ## SQL import and generation
 
-I also worked with an application for creating entity-relationship diagrams from database schemas. I wanted it to have a project explorer similar to the one in SQL Server Management Studio, where tables and schemas could be browsed individually.
+I was also working with an application for creating entity-relationship diagrams from database schemas. I wanted to introduce a project explorer similar to the one in SQL Server Management Studio, where the schemas and tables belonging to a project could be browsed individually. The application already supported importing SQL files, but the import functionality needed to be extended to extract schema names from the table definitions.
 
 Part of the SQL used during testing looked like this:
 
@@ -225,38 +197,28 @@ CREATE TABLE [common].[LocationType]
 );
 ```
 
-The complete file also contained tables belonging to the `dbo` and `org` schemas.
+The complete file contained additional tables belonging to the `dbo` and `org` schemas. One agent initially imported all the tables into `dbo`, while the other preserved their respective schema names. This was easy to identify from the project explorer, and subsequent changes addressed the problem.
 
-One of the agents initially imported all the tables into `dbo`, whereas the other correctly extracted the schema names. This was easy to identify by looking at the project explorer.
-
-There was, however, another problem that was only noticed after testing had been completed.
-
-The application provided two ways to view the generated SQL. Selecting an individual table displayed its definition, while the project-level SQL view displayed the definitions for the entire database.
-
-The individual table view correctly generated the following column definitions:
+Something that was missed during testing concerned the SQL generated by the application itself. The application allowed us to view the SQL for an individual table as well as the SQL for the entire project. When viewing the definition of `common.LocationType`, the two `BIT` columns correctly appeared as follows:
 
 ```sql
 [IsPhoneLocationType] BIT NOT NULL DEFAULT (0),
 [IsAddressLocationType] BIT NOT NULL DEFAULT (0)
 ```
 
-In the SQL generated for the entire project, however, the default constraints were missing:
+When viewing the SQL for the entire project, however, the default constraints were missing.
 
 ```sql
 [IsPhoneLocationType] BIT NOT NULL,
 [IsAddressLocationType] BIT NOT NULL
 ```
 
-If someone were to create a database using the second script and insert a row without specifying values for these columns, the insertion would fail rather than use the default values.
+If the database were created using the project-level SQL, an attempt to insert a row without providing values for these columns would fail. The two views were presenting different definitions of what was supposed to be the same table.
 
-Most of the testing had been concerned with whether the tables were imported into the correct schemas, whether duplicate tables were handled correctly, and whether selecting a table opened the corresponding SQL view.
-
-The project-level SQL had not been examined closely enough. I also didn't establish whether the problem had been introduced by the changes or whether it already existed.
+Most of the testing had been concerned with importing tables, extracting schema names, preventing duplicates and navigating between the individual tables. Although I had examined the SQL generated for individual tables, I had not paid enough attention to the SQL generated for the entire project. I also did not establish whether the changes had introduced the problem or whether it already existed.
 
 ---
 
-Had I stopped after fixing the division by zero in SymPy, I would have had a working implementation for the original example and a regression test to accompany it. It was only when I started looking at other expressions that the problem with the ordering of boolean operands became apparent.
+When I started working on the SymPy problem, I was primarily concerned with the division by zero. Counting the calls to `sin` seemed like a reasonable way to make sure the fix did not interfere with the optimisation. From there, I became interested in expressions that appeared in conditions, then in nested conditions, and eventually in the order in which the printer emitted boolean operands.
 
-This is something I enjoy about working with coding agents on unfamiliar codebases. I do not always know enough about a problem when I first describe it to the agent. Sometimes it is only after reading the implementation and trying it with a few different inputs that I begin to understand what I actually want it to do.
-
-By the time I had finished working on the SymPy problem, it had turned into something considerably more interesting than the division by zero I had started with.
+I could probably have included all these cases in the initial description of the problem if I had been more familiar with SymPy's internals. Much of what I wanted from the implementation, however, only became apparent while examining the generated functions. This is one of the things I enjoy about working with coding agents on unfamiliar codebases. I can try an implementation, spend some time understanding the relevant parts of the application, and gradually become more specific about the behaviour I want, rather than having to establish all of it before making the first change.
