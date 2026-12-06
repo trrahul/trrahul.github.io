@@ -7,52 +7,38 @@ categories: [Projects, Programming]
 collection_id: xamlmcp
 tags: [XamlMcp, XAML, MCP, WPF, dotnet]
 toc: true
+mermaid: true
 ---
 
-AI coding assistants are good at reading XAML. The gap appears after the application starts: the assistant cannot see which controls actually exist, which style supplied a value, whether a command is enabled, or what appeared after a click.
+Suppose you are working on a WPF application and notice that the Save button is disabled. If you ask a coding assistant to investigate, it will probably look at the XAML, find the command bound to the button and read its `CanExecute` implementation.
 
-I built [XamlMcp](https://github.com/trrahul/XamlMcp) to close that gap. It connects an MCP client to an instrumented Avalonia, WPF, WinUI 3, or .NET MAUI application. The client can inspect the UI tree, read and change properties, examine styles and resources, take screenshots, send input, and invoke supported automation actions.
+Depending on the application, that might be enough to find the problem. But the button could also be disabled because one of its parent controls is disabled. The command might have been bound to a different object than you intended. Both are easier to investigate if you can inspect the button while the application is running.
 
-This guide uses WPF and `1.0.0-preview.2` for the shortest complete setup. The [XamlMcp documentation](/xamlmcp/) has the corresponding setup for Avalonia, WinUI 3, and .NET MAUI.
+As developers, we can do this using tools such as Snoop or Visual Studio's Live Visual Tree. I wanted coding assistants to have a similar way of examining a running application, which is why I built [XamlMcp](https://github.com/trrahul/XamlMcp).
 
-## The missing runtime context
+XamlMcp works with WPF, Avalonia, WinUI 3 and .NET MAUI. In this post, I'll use a WPF application and show how to connect to it from Claude Code or Codex.
 
-Source code tells an assistant how the UI ought to be built. A running application tells it what actually happened.
+## What you need
 
-A property may come from a style, binding, inherited value, or local override. A control may exist only after navigation or data-template expansion. A command may be present but disabled because `CanExecute` returned false. None of that is reliably visible from the XAML file alone.
+The examples in this post use XamlMcp `1.0.0-preview.2`. You will need:
 
-XamlMcp gives the assistant a way to ask the application directly. It can inspect the current tree, follow a node to its ancestors, read property value sources, examine styles and resources, and observe the result of an interaction.
+- A WPF application targeting .NET 8 or later.
+- The .NET 10 SDK to run the XamlMcp server.
+- An MCP client such as Claude Code or Codex.
 
-## How it fits together
+## Adding XamlMcp to the application
 
-XamlMcp has two parts:
+### Installing the NuGet package
 
-- A small framework package runs inside the application and exposes framework-specific inspection and interaction.
-- `XamlMcp.Server` runs as a local MCP server and translates client tool calls into the authenticated protocol used by the application.
+Open a terminal in your WPF application project and run:
 
-Claude Code, Codex, or another MCP client starts the server when it needs it. There is no persistent XamlMcp service to run. The application remains a process you launch and control.
-
-Discovery and transport are local. Desktop applications use a current-user named pipe. MAUI Android uses an ADB-forwarded device-loopback connection to a debuggable application. Each application launch has its own credentials.
-
-## Prerequisites
-
-You need:
-
-- a modern .NET WPF application targeting .NET 8 or later;
-- the .NET 10 SDK for the XamlMcp server; and
-- an MCP client such as Claude Code or Codex.
-
-The application and the MCP server run locally. XamlMcp does not send the application's UI state to a hosted XamlMcp service.
-
-## Add the WPF agent
-
-Add the framework package to the application project:
-
-```powershell
+```bash
 dotnet add package XamlMcp.Wpf --version 1.0.0-preview.2
 ```
 
-Then attach the agent from `Application.OnStartup`:
+### Initialising XamlMcp
+
+Open `App.xaml.cs` and call `AttachXamlMcp()` from the application's `OnStartup` method:
 
 ```csharp
 using System.Windows;
@@ -68,106 +54,170 @@ public partial class App : Application
 }
 ```
 
-The WPF attachment method is conditional on `DEBUG`, so the call site disappears from the application's Release build. The agent uses the `Application.Dispatcher` that performs the attachment; windows owned by secondary WPF UI threads are outside the current session.
+The method is conditional on the `DEBUG` compilation symbol. When you build the application using the normal Release configuration, the compiler leaves out the call to `AttachXamlMcp()`. There is no need to put it inside an additional `#if DEBUG` block.
 
-## Connect an AI client
+The agent uses the application's dispatcher. If your WPF application creates windows on separate UI threads, windows belonging to those threads will not be available through this session.
 
-XamlMcp.Server is a .NET tool that speaks MCP over standard input and output. The AI client starts it when needed, so there is no separate server process to launch or keep running.
+## Running the application
 
-For Claude Code, register it for your user account:
+Start the application in Debug mode from your IDE or run the following command from the project directory:
 
-```powershell
-claude mcp add --scope user xamlmcp -- dnx XamlMcp.Server@1.0.0-preview.2
-```
-
-For Codex, run:
-
-```powershell
-codex mcp add xamlmcp -- dnx XamlMcp.Server@1.0.0-preview.2
-```
-
-Both commands use `dnx`, included with the .NET 10 SDK, to run the published tool without installing it globally. Start a new client session after registering the server.
-
-## Why the Windows Driver exists
-
-The framework agent can inspect UI owned by WPF, but not every window shown by a WPF application belongs to the WPF tree. A native file picker or message box is a separate Win32 window. It will not appear in `tree`, and ordinary XamlMcp input cannot address it.
-
-The optional Windows Driver covers that boundary. It runs inside `XamlMcp.Server` and adds four tools:
-
-- `dialog-wait` waits for a native dialog opened by the attached application;
-- `dialog-act` selects a button, sets a file name, accepts, or cancels the dialog;
-- `window-list` returns the application's top-level windows; and
-- `window-act` activates, moves, resizes, or closes one of those windows.
-
-The Driver is disabled by default because it works at the operating-system window level rather than inside the framework agent. Enable it by adding `--enable-driver` to the server command used by the MCP client:
-
-```powershell
-dnx XamlMcp.Server@1.0.0-preview.2 --enable-driver
-```
-
-It only matches windows owned by the attached application's process. Dialogs must appear after the last mutating XamlMcp call, file paths are restricted to configured roots, and elevated applications and non-interactive sessions are rejected. The Driver is Windows-only and works with Windows applications using any of the supported XAML frameworks.
-
-## Launch the application
-
-Start the application in the Debug configuration:
-
-```powershell
+```bash
 dotnet run --configuration Debug
 ```
 
-Leave the application running. XamlMcp discovers instrumented applications; it does not start the application for you.
+Leave the application running. XamlMcp can discover applications that have been started with the agent attached, but it does not launch the application itself.
 
-## Verify the setup
+## Connecting Claude Code or Codex
 
-Open Claude Code or Codex in the application repository and ask:
+The coding assistant communicates with a separate program called `XamlMcp.Server`. It is distributed as a .NET tool, and the MCP client starts it when needed. You do not have to launch it yourself.
 
-> Use XamlMcp to list the running applications, attach to my app, and show its UI tree.
+### Claude Code
 
-The client should call `list-apps`, attach to the returned application instance, and then call `tree`. If it returns the live UI hierarchy, the framework agent, local transport, MCP server, and client configuration are all connected.
+```bash
+claude mcp add --scope user xamlmcp -- dnx XamlMcp.Server@1.0.0-preview.2
+```
 
-These are MCP tool calls made by the AI client. They are not commands to type into PowerShell.
+### Codex
 
-## Try a real inspection task
+```bash
+codex mcp add xamlmcp -- dnx XamlMcp.Server@1.0.0-preview.2
+```
 
-Once attached, ask questions about the UI instead of manually choosing tool names. For example:
+Both commands use `dnx`, which is included with the .NET 10 SDK and allows you to run a .NET tool without installing it globally.
 
-> Find the Save button, tell me whether it is enabled, and show the properties and command information that explain its current state.
+Start a new Claude Code or Codex session after registering the server.
 
-Or:
+## Inspecting the application
 
-> Take a screenshot, inspect the selected control's styles and resources, and explain why its background has that value.
+### Checking the connection
 
-The client can combine tree navigation, property inspection, screenshots, styles, resources, input, and automation actions. Exact support depends on the framework and control. The capability map returned by `attach` is authoritative for the running process.
+Open the coding assistant in your application's repository and ask:
 
-## What is available
+> Use XamlMcp to list the running applications, attach to my application, and show me its UI tree.
 
-At a task level, XamlMcp can:
+The assistant can use `list-apps` to find the running application, `attach` to connect to it, and `tree` to retrieve its UI hierarchy. These are MCP tools that the assistant calls, rather than commands you need to enter in a terminal.
 
-- navigate and search the live visual or logical UI tree;
-- read properties, value sources, styles, resources, automation patterns, and command bindings;
-- set supported properties or clear local values;
-- capture windows and controls as MCP images;
-- send input or invoke supported automation actions and commands;
-- enumerate and open packaged application assets; and
-- optionally work with app-owned native windows and dialogs on Windows.
+When the assistant attaches to an application, it also receives a list of the operations available for that session. This is useful because not every operation is supported by every UI framework.
 
-Mutating operations can return an observed digest. This lets the assistant see what changed after an action instead of assuming it worked.
+### Investigating a control
 
-## Other XAML frameworks
+Returning to the disabled Save button from earlier, you could ask the assistant:
 
-The overall flow is the same for every supported framework:
+> Find the Save button and determine whether it is enabled. Examine its properties and the command associated with it.
 
-1. add the matching agent package;
-2. attach the agent during application startup;
-3. launch the instrumented application; and
-4. let the MCP client discover and attach to it.
+If you are investigating a problem with a style instead, you might ask:
 
-The startup code and platform limits differ. Use the [getting-started documentation](/xamlmcp/#configure) for Avalonia, WinUI 3, and .NET MAUI, and consult the [framework feature matrix](https://github.com/trrahul/XamlMcp/blob/master/docs/framework-feature-matrix.md) for the supported operations.
+> Take a screenshot of the application, inspect the selected control's styles and resources, and explain where its background colour comes from.
 
-## Framework differences
+The assistant can use the information it obtains from the running application to decide which parts of the source code to examine. If the background comes from a style, for example, it can look for the definition of that style in the repository rather than searching for every place where the background might have been set.
 
-Avalonia currently exposes the broadest surface, including class and pseudo-class operations. WPF reports its own style, trigger, routed-input, and rendering model. WinUI works with its visual tree and known dependency-property catalog. MAUI exposes logical MAUI elements on Windows and Android rather than native handler views.
+## How XamlMcp works
 
-Screenshots and input follow the platform. WPF input is routed rather than physical raw input. WinUI uses guarded raw input. MAUI uses guarded raw input on Windows and activity/view-stack input on Android. The capability map returned by `attach` describes what is available for the running application.
+### The framework agent and the MCP server
 
-XamlMcp is [available on NuGet](https://www.nuget.org/packages/XamlMcp.Server), listed in the public MCP Registry as `io.github.trrahul/xamlmcp`, and developed on [GitHub](https://github.com/trrahul/XamlMcp).
+The NuGet package we added earlier runs inside the WPF application. It has access to WPF's APIs and uses them to find controls, examine their properties and interact with them. There are corresponding packages for the other supported frameworks because each framework provides its own APIs for doing these things.
+
+The MCP server runs in a separate process. When the assistant makes a tool call, the server sends a request to the agent inside the application and returns the result to the assistant.
+
+```mermaid
+flowchart TD
+    subgraph Host["Development machine"]
+        direction TB
+        A["Claude Code / Codex"]
+        B["XamlMcp.Server"]
+
+        subgraph App["WPF application process"]
+            C["XamlMcp.Wpf"]
+            D["WPF controls and UI tree"]
+            C <--> D
+        end
+
+        A <-->|MCP · stdio| B
+        B <-->|Named pipe| C
+    end
+
+```
+
+### Communication between processes
+
+On desktop platforms, the agent and server communicate through a named pipe restricted to the current user. Each launch of the application has its own credentials, which are used to authenticate the connection.
+
+Both processes run locally. XamlMcp does not send the application's UI state to a hosted XamlMcp service. The assistant receives the results of its tool calls, and how those results are handled depends on the MCP client you are using.
+
+On Android, the application runs on a different device and the server connects to it using ADB. I'll cover that setup in a [separate post](/posts/inspect-a-maui-android-app-with-xamlmcp/).
+
+## What the assistant can inspect
+
+### The UI tree
+
+The XAML in a WPF application does not necessarily describe all the controls that are present at a particular moment. For example, the controls defined in a data template may not be created until the application has some data to display. Depending on how a list is virtualised, some of its items may not have corresponding controls at all.
+
+XamlMcp lets the assistant navigate and search the tree of elements that currently exist. It can find a control and examine its parents and children, which can be useful when a control is affected by the state of another element in the tree.
+
+### Properties, styles and resources
+
+Determining the value of a dependency property in WPF often involves more than looking at the XAML in which the control is declared.
+
+Suppose a button has a red background, but there is no `Background` property set on the button in XAML. The colour could have come from a style elsewhere in the application, a trigger within that style or a binding. Some code might also have assigned a new value after the button was created.
+
+The assistant can read the current value of the property and examine its value source. It can also inspect styles, triggers and resources associated with an element. This information can help it narrow down where to look in the source code.
+
+The assistant can change supported property values or clear local values as well. For instance, it could remove a locally assigned background to see how the control looks when the value is supplied by its style.
+
+### Interacting with controls
+
+The assistant can send input, examine command bindings and invoke commands or automation actions supported by a control.
+
+This is useful when investigating a problem that only occurs after a particular sequence of interactions. The assistant could navigate to a page, select an item from a list and examine the controls that are created as a result.
+
+In WPF, input is sent through the framework's routed input system rather than as physical mouse or keyboard input at the operating system level.
+
+Some operations that change the application also return information about what was observed after the operation. The assistant can use this information to check the result of an interaction.
+
+### Screenshots
+
+XamlMcp can capture screenshots of windows and individual controls. The screenshots are returned as images through MCP.
+
+This is particularly useful for layout problems. The assistant can examine the dimensions and other properties of a control, but it can also look at how the control actually appears alongside the rest of the application.
+
+### Packaged assets
+
+The assistant can enumerate and open packaged application assets where the framework supports this operation.
+
+## Working with native Windows dialogs
+
+### Why a separate driver is needed
+
+Not every window opened by a WPF application is itself a WPF window.
+
+Consider an application that uses the standard Windows file picker. The button that opens it belongs to the WPF application, but the file picker is a native Windows dialog. Its controls do not appear in the WPF tree, and the WPF agent cannot interact with them using its usual input tools.
+
+Without another way to interact with the dialog, an assistant could open the file picker but would not be able to select a file and continue with the operation it was performing.
+
+XamlMcp has an optional Windows Driver for working with these windows. Unlike the framework agent, the driver runs inside the MCP server and works with windows at the operating system level.
+
+### Available operations
+
+The driver adds four MCP tools:
+
+| Tool | What it does |
+| --- | --- |
+| `dialog-wait` | Waits for a native dialog opened by the attached application. |
+| `dialog-act` | Selects a button, sets a file name, accepts or cancels a dialog. |
+| `window-list` | Lists the top-level windows belonging to the application. |
+| `window-act` | Activates, moves, resizes or closes one of those windows. |
+
+### Enabling the driver
+
+The driver is disabled by default. To enable it, add `--enable-driver` to the command that your MCP client uses to start the server:
+
+```bash
+dnx XamlMcp.Server@1.0.0-preview.2 --enable-driver
+```
+
+If you have already registered XamlMcp with your coding assistant, update the existing server configuration to include the argument.
+
+### Which windows the driver can interact with
+
+The driver only works with windows owned by the process of the application to which the assistant is attached. When waiting for a dialog, it only considers dialogs that appeared after the most recent XamlMcp call that changed the application. This helps prevent it from interacting with a dialog that was

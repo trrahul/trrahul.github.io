@@ -11,6 +11,7 @@ panel_includes: []
 <div class="home-landing">
   <!-- ============ PROFILE (editorial) ============ -->
   <section class="profile va">
+    <div class="p-banner" aria-hidden="true"></div>
     <h1 class="p-name">{{ hp.name | default: site.title }}</h1>
     {% if hp.tagline %}<p class="p-tag">{{ hp.tagline }}</p>{% endif %}
     {% if hp.blurb %}<p class="p-blurb">{{ hp.blurb | newline_to_br }}</p>{% endif %}

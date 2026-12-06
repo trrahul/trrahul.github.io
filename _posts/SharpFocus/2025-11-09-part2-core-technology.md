@@ -7,23 +7,29 @@ categories: [SharpFocus]
 collection_id: sharpfocus
 tags: [csharp, roslyn, ide-extension]
 ---
+In [Part 1](/posts/part1-getting-started/), we looked at a method from SharpFocus's own analysis engine. The method keeps a queue of blocks that need to be analysed. As it processes each block, it compares the new state with the previous one and decides whether other blocks need to be analysed again.
 
-Part 2 of 3 in the [SharpFocus](https://github.com/trrahul/SharpFocus) series. Start with [Part 1: Understanding Code Through Data Flow](/posts/part1-getting-started/) if you haven't.
+I left out quite a bit of detail about what these blocks contain, what is stored in the states, and why the same block might need to be processed more than once. In this post, I want to go through those parts of the implementation.
 
-Part 1 was about what a slice is. This part is about how SharpFocus actually computes one: how it represents your program, how dependency sets flow through it, and the judgement calls I made around aliases, mutations, and the places where I chose to over-report rather than risk missing something.
+## Representing a C# method
 
-### Two views of the program
+### Syntax, symbols and operations
 
-Raw source text is the wrong place to start. The analysis needs names resolved to the symbols they refer to, expressions tagged with their types, and branches turned into edges it can walk. SharpFocus gets two things from Roslyn to make that possible:
+When analysing C# code, we need to know more about a variable than its name. Two methods can contain local variables with identical names, for instance, without there being any relationship between them. A member access such as `customer.Address` also requires us to know the type of `customer` and which member the name `Address` refers to.
 
-1. The semantic model answers "what does this name refer to?" and "what type does this expression produce?"
-2. The control flow graph (CFG) is a directed graph whose nodes are basic blocks (a run of statements with one entry and one exit) and whose edges are the possible jumps between them.
+Roslyn provides a semantic model that can answer these questions. Given a node in the syntax tree, we can obtain the symbol it refers to, its type and other information about how the compiler interprets it.
 
-The CFG is what the dataflow algorithm walks. The semantic model is what makes each step accurate.
+Roslyn also exposes an operation tree through the `IOperation` interface. This is particularly useful for an analysis like SharpFocus because different kinds of operations are represented by different interfaces. A simple assignment is an `ISimpleAssignmentOperation`, which gives us its target and the value being assigned. A compound assignment has its own interface, as do method calls, property references and increments.
 
-#### Basic blocks and control flow
+I can use these interfaces to identify reads and writes without having to recognise each of the ways an operation might have been written in C#.
 
-For example:
+### The control flow graph
+
+The operation tree still does not give us a convenient way to follow the different paths through a method. For that, SharpFocus uses Roslyn's `ControlFlowGraph` API.
+
+A control flow graph consists of basic blocks connected by directed edges. The operations within a block run in sequence. At the end of the block, execution may continue to one of several successor blocks, depending on the outcome of a condition. A loop introduces an edge that leads back to an earlier part of the graph.
+
+Consider a method that calculates the total for an order:
 
 ```csharp
 decimal ComputeOrderTotal(Order order, IPricingService pricing)
@@ -44,294 +50,272 @@ decimal ComputeOrderTotal(Order order, IPricingService pricing)
 }
 ```
 
-Three things in here matter for the analysis:
+There are two ways to return from this method. If the order is empty, none of the calculations in the loop will take place. If there are items, the method will return to the beginning of the loop after processing each one. Within the loop, the price is sometimes modified before it is used to calculate the subtotal.
 
-1. The early `return 0m` is a second way out of the method. A backward slice from the final return has to leave out the guard's then-branch, even though it sits earlier in the source.
-2. The `foreach` adds a back edge, an arrow from the end of the loop body back to the top. `subtotal` carries from one iteration into the next, so the dependency set for a read inside the loop only settles once the analysis has gone around the loop enough times that the set stops growing. Going around until it stops growing is the work the fixpoint does.
-3. `pricing.LookupPrice` is a black box. With nothing describing what it does, the analyzer has to assume the call might have changed `pricing` and anything reachable through it. That assumption is the conservatism that bloats dependency sets later on.
+{% include diagram.html name="sharpfocus-cfg-basic-blocks" alt="Simplified control flow graph for ComputeOrderTotal, showing the early return, loop, conditional discount and back edge" caption="A simplified representation of the control flow. The blocks are grouped for illustration rather than taken directly from Roslyn." %}
 
-Roslyn lowers the method to eight basic blocks:
+The back edge is of particular interest here. When we reach `subtotal += unit * item.Quantity`, the value of `subtotal` may have come from its initial assignment or from an earlier iteration of the loop. When analysing the loop, we need to take both possibilities into account.
 
-```
-B0  guard            evaluate: order.Items.Count == 0
-B1  early return     return 0m
-B2  loop init        subtotal = 0m;  acquire enumerator
-B3  loop test        MoveNext() ?
-B4  body fetch       unit = pricing.LookupPrice(item.Sku);
-                     evaluate: item.Quantity >= 10
-B5  bulk discount    unit *= 0.9m
-B6  accumulate       subtotal += unit * item.Quantity
-B7  exit             return order.IsTaxExempt ? subtotal : subtotal * 1.08m
-```
+The actual graph produced by Roslyn is more detailed than the one in the diagram. It contains entry and exit blocks, and it can introduce additional operations, captures and regions to represent constructs such as `foreach` and conditional expressions.
 
-The edges are where the shape stops being a tree:
-
-- `B0 -> B1` when the guard fires; otherwise `B0 -> B2`.
-- `B2 -> B3 -> B4` enters the body. `B3 -> B7` leaves once the enumerator is exhausted.
-- Inside the body, `B4 -> B5` on the bulk-discount branch and `B4 -> B6` otherwise. Both rejoin at `B6`.
-- `B6 -> B3` is the back edge. It's what separates the CFG from the syntax tree, and it's the reason the algorithm has to iterate.
-
-{% include diagram.html name="sharpfocus-cfg-basic-blocks" alt="Control flow graph for ComputeOrderTotal: eight basic blocks with an early-return guard, a foreach loop with a back edge, and a nested branch in the body" %}
-
-The graph answers questions the bare syntax tree can't. Which statements can reach this read of `subtotal`? Everything on any path from B2 through one or more passes of B6. Which statements does this write reach? B7, and B6 itself on later iterations.
-
-Roslyn's `ControlFlowGraph` API builds these graphs. SharpFocus uses it as-is and layers its own per-block state on top.
-
-### Places
-
-A place is the analysis's name for a memory location you can read or write. In C# that covers locals (`subtotal`, `unit`, `item`), parameters (`order`, `pricing`), fields (`_currentOrder`, `Config.Timeout`), and properties (`order.Status`, `customer.Address.City`).
-
-Internally a place is a base symbol plus an optional access path of nested member accesses. See [Place.cs (lines 6-36)](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Models/Place.cs#L6-L36).
-
-The access path is what lets the analysis tell a write to `order.Status` apart from a write to `order.Total`. Both touch `order`, but only one of them invalidates anything that depended on `Total`.
-
-```
-Place { Symbol = "x",        AccessPath = [] }
-Place { Symbol = "order",    AccessPath = ["Status"] }
-Place { Symbol = "customer", AccessPath = ["Address", "City"] }
-```
-
-### The dependency lattice
-
-The per-block state is a map from places to dependency sets. Each entry says "here is the set of program locations whose values flow into this place". See [FlowDomain.cs (lines 6-50)](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Models/FlowDomain.cs#L6-L50). A `Location` is a (basic block, statement index) pair.
-
-`FlowDomain` is a lattice:
-
-- Join is set union.
-- Order is the subset relation.
-- Bottom is the empty domain.
-
-Two properties make the algorithm safe to run. The lattice has finite height, meaning the sets can only grow so far, because a method has a finite number of locations to put in them. And the transfer functions are monotonic: they only ever add to a set, never quietly drop something. Put those together and the iteration is guaranteed to stop instead of spinning forever.
-
-### The dataflow algorithm
-
-The core loop is the textbook forward worklist. A worklist is a to-do list of blocks; you take one off, process it, and if its output changed you put the blocks downstream of it back on the list, repeating until the list empties:
-
-```
-1. Initialize: empty FlowDomain for each block
-2. Worklist <- all blocks in CFG
-3. While worklist is not empty:
-     a. Remove block B from worklist
-     b. Compute input state by joining predecessor states
-     c. Apply transfer function to get output state
-     d. If output state changed:
-          - Update stored state for B
-          - Add all successor blocks to worklist
-4. Return final states
-```
-
-The implementation is in [DataflowEngine.cs (lines 26-65)](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Engine/DataflowEngine.cs#L26-L65). The interesting part is the transfer function, the bit that says how one statement changes the dependency sets.
-
-#### Transfer function for assignments
-
-For an assignment `x = y + z` at location L:
-
-```
-deps_out(x) = {L} ∪ deps_in(y) ∪ deps_in(z)
-```
-
-`x` depends on the assignment itself, plus everything that flowed into the right-hand side. Worked through a short example:
+In [`ControlFlowGraphFactory.cs`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.LanguageServer/Services/ControlFlowGraphFactory.cs), SharpFocus obtains the operation associated with the method or constructor and passes it to Roslyn:
 
 ```csharp
-int a = 5;        // L1: deps(a) = {L1}
-int b = 10;       // L2: deps(b) = {L2}
-int c = a + b;    // L3: deps(c) = {L3, L1, L2}
-int d = c * 2;    // L4: deps(d) = {L4, L3, L1, L2}
+private static ControlFlowGraph? BuildControlFlowGraph(
+    IOperation? operation,
+    CancellationToken cancellationToken)
+{
+    return operation switch
+    {
+        IMethodBodyOperation methodBody =>
+            ControlFlowGraph.Create(methodBody, cancellationToken),
+        IConstructorBodyOperation ctorBody =>
+            ControlFlowGraph.Create(ctorBody, cancellationToken),
+        IBlockOperation block =>
+            ControlFlowGraph.Create(block, cancellationToken),
+        _ => null
+    };
+}
 ```
 
-Dependencies carried in from the right-hand side stick around as you go. By L4, `d` carries the whole chain back to L1 and L2.
+SharpFocus does not construct its own graph from the C# syntax. It works with the graph returned by Roslyn and associates its own analysis information with the blocks and operations in it.
 
-#### Joining at branches
+## What the analysis stores
 
-When two paths reach the same block, the input state is the union of their output states:
+### Places and program locations
+
+There are two types in SharpFocus that appear throughout the implementation: `Place` and `ProgramLocation`.
+
+A [`Place`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Models/Place.cs) represents something in the program that can be read or written. It contains a Roslyn symbol and an optional sequence of member accesses. For example, `customer.Address.City` can be represented using the symbol for `customer`, followed by the symbols for `Address` and `City`.
+
+Storing the symbols rather than their names allows the analysis to distinguish two unrelated variables with the same name. The access path also allows it to distinguish different members of the same object, such as `customer.Name` and `customer.Address`. Whether two different places can refer to the same memory is a separate question, which I will come back to in Part 3.
+
+A [`ProgramLocation`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Models/Location.cs) identifies an operation in the control flow graph. It contains the basic block and the index of the operation within that block. SharpFocus uses the index immediately after the last operation to represent a block's branch value, when it has one.
+
+A program location refers to a position in the analysed code, not a particular occurrence of that operation at runtime. Executing a statement a thousand times inside a loop does not give us a thousand different program locations.
+
+### Dependency sets
+
+SharpFocus needs to keep track of the operations that have contributed to the value of each place. This information is stored in [`FlowDomain`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Models/FlowDomain.cs).
+
+The main data structure in the class is a dictionary:
+
+```csharp
+private readonly Dictionary<Place, HashSet<ProgramLocation>> _dependencies =
+    new(PlaceComparer.Instance);
+```
+
+Consider the following two statements in `DataflowEngine.Analyze`, which we looked at in Part 1:
+
+```csharp
+var inputState = MergePredecessorStates(block, exitStates);
+var outputState = ProcessBlock(block, inputState, locationStates);
+```
+
+The second assignment reads `inputState`, so any dependencies already associated with `inputState` can also contribute to `outputState`. The call to `ProcessBlock` and its assignment introduce a new program location to the dependency set. We also have to account for the other arguments to the call.
+
+The analysis does not need to know the actual contents of a `FlowDomain` object to record this relationship. It needs to know which operations might have contributed to the values being read.
+
+## How dependencies move through the graph
+
+### The transfer function
+
+The transfer function describes how the information we have about a program changes when we encounter an operation.
+
+If we encounter an assignment, we want to know what is being written and which values are being read. For a compound assignment such as `subtotal += unit * item.Quantity`, the result also depends on the previous value of `subtotal`.
+
+SharpFocus identifies these operations using two pieces of information it collects before beginning the worklist algorithm: the places read at each program location and the mutations detected at that location.
+
+In [`DataflowTransferFunction.cs`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Engine/DataflowTransferFunction.cs), the read collector handles simple and compound assignments differently:
+
+```csharp
+case ISimpleAssignmentOperation assignment:
+    CollectReadPlacesCore(assignment.Value, result);
+    break;
+case ICompoundAssignmentOperation compoundAssignment:
+    CollectReadPlacesCore(compoundAssignment.Target, result);
+    CollectReadPlacesCore(compoundAssignment.Value, result);
+    break;
+```
+
+The previous value of the target is relevant for a compound assignment. For a simple assignment, collecting reads from the target in the same way would introduce a dependency on a value that is being overwritten. This fragment does not, by itself, account for every possible dependency involved in evaluating a complex assignment target.
+
+The transfer function then constructs a dependency set for each mutation. It starts with the location of the mutation, adds the locations of any controlling branches, and includes the dependencies already associated with the places being read and their known aliases.
+
+The following is the relevant part of `Apply`, with the surrounding code omitted:
+
+```csharp
+var dependencies = new HashSet<ProgramLocation> { mutation.Location };
+dependencies.UnionWith(controlLocations);
+
+foreach (var read in readPlaces)
+{
+    var aliases = _aliasAnalyzer.GetAliases(read);
+    foreach (var alias in aliases)
+    {
+        var existing = inputState.GetDependencies(alias);
+        dependencies.UnionWith(existing);
+    }
+}
+```
+
+What happens next depends on whether the analysis has identified other places that might refer to the target of the mutation. When there is only one target in the alias set, SharpFocus replaces its existing dependencies. When there are several, it adds the new dependencies to each of their existing sets. I will discuss why these two cases need different treatment in Part 3.
+
+### Joining states at a branch
+
+So far, we have looked at how one operation changes the state. When several branches lead to the same block, we also need a way to combine the states from those branches.
+
+A short example makes the dependency sets easier to follow:
 
 ```csharp
 int x;
 if (condition)     // L1
-    x = 1;         // L2: deps(x) = {L1, L2}
+    x = 1;         // L2
 else
-    x = 2;         // L3: deps(x) = {L1, L3}
+    x = 2;         // L3
 
-int y = x;         // L4: deps(x) = {L1, L2, L3}
-                   //      deps(y) = {L1, L2, L3, L4}
+int y = x;         // L4
 ```
 
-The condition at L1 shows up in both branches, because it decides which assignment runs. That's a control dependency, which comes up below.
+At the end of the first branch, `x` depends on L2 and on the condition at L1. At the end of the second branch, it depends on L3 and L1. We do not know which branch will be taken at runtime, so when the branches meet, we retain the dependencies from both.
 
-{% include diagram.html name="sharpfocus-dep-lattice" alt="Dependency sets merge at branch join: union of both paths propagates to the use site" %}
+{% include diagram.html name="sharpfocus-dep-lattice" alt="Illustration of dependency sets from two branches being combined before the assignment y = x" %}
 
-### Aliases
+After the join, `x` has the dependency set `{L1, L2, L3}`. Assigning it to `y` adds L4 to that set. These are the intended dependency sets for this example, rather than output captured from SharpFocus.
 
-Two variables can point at the same object, and a write through one is visible through the other:
+The `Join` method in `FlowDomain` implements this operation by creating a new domain and adding the dependencies from both input domains. The existing domains are not modified.
+
+### Why a lattice is useful here
+
+This representation gives us a mathematical way of describing the relationship between two analysis states. A state contains at least as much dependency information as another if, for every place, its set contains all the dependencies in the other state.
+
+The empty domain is the bottom element. Joining two states gives us the smallest state that contains the information from both. In this case, the join is simply the union of the dependency sets for each place.
+
+This is why the data structure is described as a lattice. It gives the engine a consistent way of combining information when multiple paths through the program arrive at the same block.
+
+For a fixed, finite set of places and program locations, there are only finitely many possible dependency sets. If the transfer functions are monotonic with respect to this ordering, iteration from the bottom can reach a stable state.
+
+Monotonicity does not mean that an assignment is prohibited from removing old dependencies. It means that providing a transfer function with more input information cannot produce less output information than providing it with less input information. An ordinary assignment can replace the previous dependencies of its target and still be monotonic.
+
+## Running the analysis
+
+### Processing the blocks
+
+We can now return to the `Analyze` method from Part 1. The main loop in [`DataflowEngine.cs`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Engine/DataflowEngine.cs) is:
 
 ```csharp
-var order = new Order();
-var backup = order;                       // backup aliases order
-order.Status = OrderStatus.Shipped;
-Console.WriteLine(backup.Status);         // prints "Shipped"
-```
-
-If the analyzer thinks `backup` is independent of `order`, a forward slice from `order` will miss the read through `backup`, and a backward slice from `backup.Status` will miss the write to `order.Status`. Either way the slice is wrong.
-
-SharpFocus tracks aliases from four sources:
-
-1. Direct assignment: `var y = x`.
-2. Argument passing: arguments alias the matching parameters inside the called method's frame.
-3. `ref` and `out` parameters: explicit aliases, by language design.
-4. Field projection: if `x` and `y` alias, then `x.F` and `y.F` alias too.
-
-The implementation is in [BasicAliasAnalyzer.cs (lines 38-96)](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Analyzers/BasicAliasAnalyzer.cs#L38-L96). The transfer function asks it, on every write, which other places that write also touches, and propagates the dependency to all of them.
-
-It works one method at a time. Aliases that come through shared collection state, like two variables holding the same dictionary entry, aren't tracked precisely. SharpFocus instead assumes any mutation to such a collection might affect every place holding a reference to it. That's soundness bought at the price of precision, a trade I made deliberately and kept making.
-
-### Mutation detection
-
-Assignment isn't the only way to write state. C# also has compound assignment (`x += 5`), increment and decrement, property setters, mutating method calls (`list.Add(item)`), and `ref`/`out` parameters.
-
-Roslyn's CFG lowers most of these to plain assignments. `x++` turns into `x = x + 1`. The detector handles the cases the lowering leaves standing. See [RoslynMutationDetector.cs (lines 68-115)](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Analyzers/RoslynMutationDetector.cs#L68-L115).
-
-For `x += y`:
-
-```
-target: x
-inputs: {x, y}     // result depends on the old value of x and on y
-status: Definitely
-```
-
-For `list.Add(item)` where `list` is mutable:
-
-```
-target: list
-inputs: {item, list}
-status: Possibly
-```
-
-`Possibly` kicks off the same conservative propagation as an unknown call: the call site lands in the dependency set of every later read of `list`. SharpFocus keeps a small allowlist of provably pure methods from the base class library (`string.ToUpper`, `Math.Abs`, and so on) that skip this. Everything else is assumed to mutate.
-
-### Control dependencies
-
-A statement nested inside a branch depends on the branch's condition, because the condition decides whether the statement runs at all:
-
-```csharp
-int result;
-if (condition)      // L1
-    result = 10;    // L2
-else
-    result = 20;    // L3
-
-return result;      // L4
-```
-
-At L4, `result` depends on L2 and L3 for its value, and on L1 for which of the two was the source.
-
-SharpFocus works these out from the post-dominator tree. The rule is: a block X controls block Y when one branch out of X always reaches Y and another branch can skip it, so X's decision is what determines whether Y runs. The construction copes with loops by feeding the back edges into the dominator computation, which keeps the tree well-defined even when the graph has cycles. Once the controlling blocks are known, the transfer function adds the controlling location to the dependency set of every place written in the block it controls.
-
-### Across method calls
-
-SharpFocus mostly stays inside one method at a time. When it reaches a call like `Foo(x)`, it doesn't dive into `Foo`; it applies three rules:
-
-1. If `x` is passed by `ref` or `out`, treat it as written.
-2. If `x` is a mutable reference type and there's no summary for `Foo`, assume its fields might be written.
-3. Add the call site to `dep(x)`, so later reads see it.
-
-This over-counts dependencies. A call that reads `x` but never changes it still gets added. The point of erring this way is that a real mutation inside `Foo` can't be silently missed.
-
-When a summary is available, the analysis uses it: it maps the called method's effects back onto the caller's places and stops at the boundary, which keeps the cost bounded.
-
-### The whole pipeline
-
-Given a method `M` and a cursor position `P`:
-
-```
-1. Resolve P to a place using the semantic model.
-2. Build the CFG for M.
-3. Initialize the flow domain (every place starts with empty deps).
-4. Run the worklist:
-     For each block:
-       a. Detect mutations.
-       b. Query the alias analyzer for affected places.
-       c. Read deps of input places.
-       d. Update deps of output places.
-       e. Add control dependencies.
-       f. Push successors.
-5. Read the fixpoint state for the place at P.
-6. Map locations back to source ranges.
-7. Hand the ranges to the editor for highlighting.
-```
-
-For most methods the worklist settles in two to four passes. Deep nesting and gnarly loops take longer, but it always terminates, for the reasons in the lattice section: the sets can only grow so far, and the transfer functions only ever grow them.
-
-{% include diagram.html name="sharpfocus-pipeline" alt="SharpFocus analysis pipeline: source code through CFG, alias, mutation, fixpoint, and slice extraction to highlighted code" %}
-
-### Things the language makes harder
-
-A few C# features need their own handling:
-
-- async/await. Roslyn's CFG already models the state machine, so the analyzer treats await blocks like any other block. The catch is that captured locals can be observed by other code between suspension and resumption, which is one more reason mutations through reference types are treated conservatively.
-- LINQ. Query syntax desugars into `Where`/`Select`/etc. calls with lambdas. The analyzer treats those like any other calls and analyzes the lambda body as a nested scope, carrying captured-variable dependencies back out to the surrounding scope.
-- Lambdas and closures. Captures are tracked through the semantic model. A read of a captured local inside a lambda feeds the slice the same way a direct read would.
-- Properties. Auto-properties behave like fields. Custom getters and setters are analyzed like methods, so a read of `order.Total` in the running example would pull in the getter's body if SharpFocus had a summary for it.
-- Generics. Type parameters don't change the dependency structure. The analysis runs on the shape of the code, not the concrete types, and Roslyn's semantic model handles the constraints.
-- Pattern matching and switch expressions. These lower to nested branches with temporary bindings. The temporaries have to be tracked carefully so dependencies flow from the matched expression, through the guards, into the result.
-
-### Putting it together
-
-A worked example, with the cursor on the final `return rounded`:
-
-```csharp
-public int ProcessOrder(Order order, decimal discount)
+while (worklist.Count > 0)
 {
-    if (order.Total < 100)
-        return 0;
+    var block = worklist.Dequeue();
+    pending.Remove(block);
+    var inputState = MergePredecessorStates(block, exitStates);
+    var previousState = exitStates[block];
+    var outputState = ProcessBlock(block, inputState, locationStates);
 
-    decimal adjusted = order.Total * (1 - discount);
-    int rounded = (int)Math.Round(adjusted);
-
-    order.ProcessedAmount = rounded;
-    return rounded;
+    if (!outputState.EquivalentTo(previousState))
+    {
+        exitStates[block] = outputState;
+        EnqueueSuccessors(block, worklist, pending);
+    }
 }
 ```
 
-The CFG has six blocks:
+Before entering the loop, the engine creates an empty `FlowDomain` for every block and puts all the blocks on the worklist. When a block is taken from the queue, `MergePredecessorStates` joins the exit states of the blocks that precede it. This gives the state with which to begin processing the block.
 
-```
-B0: if (order.Total < 100)
-B1: return 0
-B2: adjusted = order.Total * (1 - discount)
-B3: rounded = (int)Math.Round(adjusted)
-B4: order.ProcessedAmount = rounded
-B5: return rounded
-```
+`ProcessBlock` goes through the operations in order, applying the transfer function to the state and recording the result at each location:
 
-Mutation detection records writes to `adjusted`, `rounded`, and `order.ProcessedAmount`, with reads of `order`, `discount`, and the intermediate values. No aliases are created. Blocks B2 through B5 are control-dependent on B0.
-
-After the fixpoint:
-
-```
-B0: deps(order.Total)         = {L0}
-B2: deps(adjusted)            = {L2, L0, discount}
-B3: deps(rounded)             = {L3, L2, L0, discount}
-B4: deps(order.ProcessedAmount) = {L4, L3, L2, L0, discount}
-B5: deps(return value)        = {L5, L3, L2, L0, discount}
+```csharp
+for (var index = 0; index < block.Operations.Length; index++)
+{
+    var location = new ProgramLocation(block, index);
+    state = _transferFunction.Apply(state, location);
+    locationStates[location] = state;
+}
 ```
 
-The backward slice from `return rounded`:
+The branch value is processed separately after the operations, when one is present.
 
-- L5: `return rounded`
-- L3: `rounded = (int)Math.Round(adjusted)`
-- L2: `adjusted = order.Total * (1 - discount)`
-- L0: `if (order.Total < 100)` (control dependency)
-- the parameter `discount`
+Once the block has been processed, the engine compares its new exit state with the one from the previous visit. `EquivalentTo` compares the contents of the dependency sets, not the identities of the `FlowDomain` objects. If the sets differ, the successors are queued for further analysis. The `pending` set prevents a block from being added to the queue again while it is already waiting to be processed.
 
-What it leaves out: L1 (a different control path) and L4 (a write that never flows into the return).
+### Why a loop needs to be analysed more than once
 
-The forward slice from `discount`:
+Consider the following method from `DataflowEngine`, which combines the exit states of a block's predecessors:
 
-- L2: `adjusted = order.Total * (1 - discount)`
-- L3: `rounded = (int)Math.Round(adjusted)`
-- L4: `order.ProcessedAmount = rounded`
-- L5: `return rounded`
+```csharp
+private static FlowDomain MergePredecessorStates(
+    BasicBlock block,
+    Dictionary<BasicBlock, FlowDomain> exitStates)
+{
+    FlowDomain? merged = null;
 
-Change `discount` and you change the computed value, the field write, and the return.
+    foreach (var predecessor in block.Predecessors)
+    {
+        if (!exitStates.TryGetValue(predecessor.Source, out var predecessorState))
+        {
+            continue;
+        }
 
-Next in this series: [Part 3: Advanced Analysis Techniques](/posts/part3-advanced-concepts/) covers strong-versus-weak updates, summary-based analysis across methods, and where the current implementation gives up.
+        merged = merged == null
+            ? predecessorState.Clone()
+            : merged.Join(predecessorState);
+    }
+
+    return merged ?? new FlowDomain();
+}
+```
+
+Suppose a block has several predecessors. The first time the loop reaches the assignment to `merged`, the value of `merged` may have come from its initialisation to `null`. On a later iteration, it can have come from an earlier execution of that same assignment.
+
+An analysis that goes through the operations in source order only once would not account for the latter case when it first encounters the assignment. Once the information from the loop body has been carried back to the beginning of the loop, it needs to analyse the body again.
+
+We can follow just this relationship in a simplified form. Call the initial assignment to `merged` A and the assignment inside the loop B. On the first visit to the loop body, the dependency set coming from the initialisation contains A. After processing B, the new state can contain both A and B. That information is passed back to the beginning of the loop. If another visit produces the same set, there is nothing further to discover about this particular relationship. The other places and control dependencies in the real method would also need to settle.
+
+This is a fixpoint. The engine has reached a state where another application of the analysis does not change the information it has already obtained. Notice that this is quite different from executing the loop to see how many predecessors it actually processes. The analysis works with a finite set of operations in the graph, regardless of how many iterations the loop might perform at runtime.
+
+## Accounting for control flow
+
+In Part 1, we looked at the conditional call to `EnqueueSuccessors` in `Analyze`. The call does not read `outputState` directly, but whether it occurs depends on the comparison between `outputState` and `previousState`.
+
+For a backward slice of a value written inside a branch, we would also like to retain the condition that determines whether the write occurs.
+
+### Finding the controlling blocks
+
+To work out which blocks depend on a particular branch, SharpFocus uses dominators and post-dominators in [`ControlFlowDependencyAnalyzer.cs`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.Core/Analyzers/ControlFlowDependencyAnalyzer.cs).
+
+A block A dominates block B if every path from the entry of the graph to B passes through A. A post-dominator describes a related relationship in the other direction: A post-dominates B if every path from B to the exit passes through A.
+
+Think of the two assignments to `x` in the earlier example. Whichever branch is taken, execution eventually arrives at `int y = x`. The block containing that assignment post-dominates the block containing the condition. The two branches meet there, so the condition determines which assignment to `x` is performed, but not whether `y` is assigned at all.
+
+The control dependency analyser attempts to find the region of the graph affected by each branch by walking its successors until a calculated post-dominator is reached. It converts the controlling blocks to program locations, usually corresponding to their branch values. The transfer function adds these locations when calculating the dependencies of a mutation.
+
+There is a detail in the current implementation worth noting. When choosing the immediate post-dominator, it sorts candidate blocks by the size of their post-dominator sets in ascending order. This can select a block farther towards the exit rather than the nearest common successor. Consequently, the region marked as control-dependent can be larger than intended. The explanation above describes the intended relationship, not a guarantee that the current implementation computes it exactly in every graph.
+
+## Producing the slice
+
+The worklist algorithm produces information about the dependencies of places at program locations. SharpFocus still needs to turn that information into something the editor can use.
+
+{% include diagram.html name="sharpfocus-pipeline" alt="SharpFocus analysis pipeline from source code and control flow through alias and mutation analysis, fixpoint computation, slice extraction and editor highlighting" %}
+
+### Backward and forward queries
+
+The language server builds a [`FlowAnalysisCacheEntry`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.LanguageServer/Services/FlowAnalysisCacheEntry.cs) from the results. Besides the dependencies, it stores the locations at which each place is read, the detected aliases and the targets of mutations at each location.
+
+An important detail is that the cache combines the dependency sets for a place from the states recorded throughout the method. The backward query therefore obtains a method-wide collection of dependencies for that place. It is not necessarily the set of reaching definitions for the precise occurrence of the variable under the cursor.
+
+The [`BackwardSliceStrategy`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.LanguageServer/Services/Slicing/BackwardSliceStrategy.cs) retrieves these dependencies and maps the corresponding operations back to their positions in the source code.
+
+The [`ForwardSliceStrategy`](https://github.com/trrahul/SharpFocus/blob/main/src/SharpFocus.LanguageServer/Services/Slicing/ForwardSliceStrategy.cs) works differently. Starting with the selected place, it looks for reads of that place and its aliases. When a read is associated with an operation that writes to another place, it adds that target to a queue and looks for reads of it in turn. This is how the analysis can continue through intermediate variables. The current implementation is based on these recorded reads and mutation targets, rather than a complete, statement-sensitive forward slice of all data and control dependencies.
+
+### Returning the results to the editor
+
+Roslyn operations generally have an associated syntax node. Using that node, SharpFocus can obtain the range of characters in the original source file that corresponds to an operation. The language server returns these ranges, along with information about the relationships it found, to the extension.
+
+Focus Mode combines the ranges from the backward and forward queries. The extension uses them to decide which parts of the method to highlight and which parts to fade. This is the behaviour we looked at in Part 1.
+
+## A few things left to discuss
+
+I have deliberately left out much of the detail about references and method calls. It is relatively straightforward to describe a dependency between two local integers. The same is not true when several variables can refer to one object, or when the operation that modifies an object is a call to a method whose body the analysis has not examined.
+
+For example, in `DataflowEngine.Analyze`, `EnqueueSuccessors` modifies the queue and the pending set, but those changes are not explicit assignments at the call site. The mutation detector in the current implementation handles recognised assignments, increments, decrements and `ref` or `out` arguments. It does not automatically infer the effects of arbitrary calls such as `Queue<T>.Enqueue` or every call receiving a reference type. That is one of the limitations of the current analysis.
+
+In [Part 3: Advanced Analysis Techniques](/posts/part3-advanced-concepts/), I will go into how SharpFocus deals with aliases, why the transfer function sometimes replaces a dependency set and sometimes retains its previous contents, and what information the extension can obtain about fields used across multiple methods.

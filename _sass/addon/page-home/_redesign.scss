@@ -29,6 +29,7 @@
   --w40k-dim: #5a8030;
   --w40k-bg: rgba(100, 140, 40, 0.07);
   --w40k-date: rgba(160, 192, 64, 0.85);
+  --home-banner: url('/assets/img/images/home-banner-dark.webp');
 }
 
 @mixin home-vars-light {
@@ -52,6 +53,7 @@
   --w40k-dim: #7a5c1a;
   --w40k-bg: rgba(192, 144, 48, 0.06);
   --w40k-date: rgba(122, 92, 26, 0.75);
+  --home-banner: url('/assets/img/images/home-banner.webp');
 }
 
 html {
@@ -89,6 +91,16 @@ $home-font-w40k: 'Cinzel', serif;
   /* ---- Profile (name-first) ---- */
   .profile {
     margin-bottom: 2.4rem;
+
+    // Decorative banner above the name. A background image so it can swap
+    // with the theme (see --home-banner in the vars mixins above).
+    .p-banner {
+      width: 100%;
+      max-width: 46rem;
+      aspect-ratio: 1600 / 394;
+      margin: 0 0 1.6rem;
+      background: var(--home-banner) left center / contain no-repeat;
+    }
 
     // Name leads; larger than the collection-page header, no width clamp.
     .p-name {
