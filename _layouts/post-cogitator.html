@@ -1,0 +1,42 @@
+---
+layout: post
+---
+
+{%- comment -%}
+  Warhammer-related tech posts. Renders through the normal post layout, which
+  adds the `cogitator-post` class and the Cinzel eyebrow when it sees this
+  layout name. Styling lives in _sass/addon/post-cogitator.scss.
+
+  Chirpy's head.html only loads these two stylesheets for `layout: post`, so
+  they are linked here. The matching scripts are handled by the local
+  _includes/js-selector.html override.
+{%- endcomment -%}
+{% include origin-type.html %}
+<link rel="stylesheet" href="{{ site.data.origin[type]['lazy-polyfill'].css | relative_url }}">
+<link rel="stylesheet" href="{{ site.data.origin[type].glightbox.css | relative_url }}">
+
+{%- comment -%}
+  Lens-fringe filter for the image feed effect (post-cogitator.scss, "Image
+  feed"). Splits red and blue sideways, then screens a blurred copy back as
+  bloom. Has to be in the page: Chrome ignores filters in external SVG files.
+{%- endcomment -%}
+<svg class="cog-defs" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <filter id="cog-fringe" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+      <feColorMatrix in="SourceGraphic" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0"/>
+      <feOffset dx="-1.4" result="r"/>
+      <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="g"/>
+      <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0"/>
+      <feOffset dx="1.4" result="b"/>
+      <feBlend in="r" in2="g" mode="screen" result="rg"/>
+      <feBlend in="rg" in2="b" mode="screen" result="rgb"/>
+      <feGaussianBlur in="rgb" stdDeviation="5" result="blur"/>
+      <feComponentTransfer in="blur" result="glow">
+        <feFuncR type="linear" slope=".4"/><feFuncG type="linear" slope=".4"/><feFuncB type="linear" slope=".4"/>
+      </feComponentTransfer>
+      <feBlend in="rgb" in2="glow" mode="screen"/>
+    </filter>
+  </defs>
+</svg>
+
+{{ content }}

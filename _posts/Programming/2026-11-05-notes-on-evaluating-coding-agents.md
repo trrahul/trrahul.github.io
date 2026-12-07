@@ -1,8 +1,8 @@
 ---
 layout: post
-title: "Notes on evaluating coding agents"
+title: "Notes on evaluating coding agents, Part 1"
 description: "Some observations from evaluating coding agents, including a SymPy optimisation bug and a problem with SQL generation."
-date: 2026-11-15 12:00:00 +0530
+date: 2026-11-05 12:00:00 +0530
 categories: [Programming]
 tags: [ai, coding-agents, python, sympy, testing]
 ---

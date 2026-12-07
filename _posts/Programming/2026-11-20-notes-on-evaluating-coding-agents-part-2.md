@@ -1,8 +1,8 @@
 ---
 layout: post
-title: "Notes on evaluating coding agents, part 2"
+title: "Notes on evaluating coding agents, Part 2"
 description: "Further notes on evaluating coding agents, covering configuration merging in Starship, recurring reminders in Memos, and the difference between what agents test and what they assume"
-date: 2026-12-05 09:00:00 +0530
+date: 2026-11-20 09:00:00 +0530
 categories: [Programming]
 tags: [ai, coding-agents, rust, go, testing]
 ---

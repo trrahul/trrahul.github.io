@@ -14,12 +14,6 @@
 #   w40k   - true to render the row in the Warhammer 40,000 (Cinzel/green) style
 #   order  - sort order in the list (ascending)
 
-- slug: warhammer40k
-  name: Warhammer 40,000
-  desc: Works from the grim dark.
-  w40k: true
-  order: 1
-
 - slug: sharpfocus
   name: SharpFocus
   desc: Program slicing for C# - VSCode and Rider extensions.
@@ -29,3 +23,9 @@
   name: XamlMcp
   desc: Runtime inspection and interaction for XAML applications through MCP.
   order: 3
+
+- slug: cogitator
+  name: Cogitator
+  desc: Retrieval experiments on the Horus Heresy novels.
+  w40k: true
+  order: 4

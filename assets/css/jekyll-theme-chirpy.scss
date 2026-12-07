@@ -25,6 +25,7 @@
 @use 'addon/mermaid'; // Mermaid diagram container (Tokyo Night palette)
 @use 'addon/diagram'; // Theme-aware Excalidraw diagrams (tools/diagrams/)
 @use 'addon/post-w40k'; // W40K post — cogitator terminal aesthetic
+@use 'addon/post-cogitator'; // Warhammer-related tech posts — recoloured post UI
 
 /* Page-specific Styles */
 @use 'addon/page-home'; // Home page: post cards, category filter

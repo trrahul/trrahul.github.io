@@ -9,7 +9,21 @@ panel_includes:
 
 {% include toc-status.html %}
 
-<article class="px-1{% if page.categories contains 'Warhammer40K' %} w40k-post{% endif %}{% if page.categories contains 'Science' %} science-post{% endif %}" data-toc="{{ enable_toc }}">
+<article class="px-1{% if page.categories contains 'Warhammer40K' %} w40k-post{% endif %}{% if page.categories contains 'Science' %} science-post{% endif %}{% if page.layout == 'post-cogitator' %} cogitator-post{% endif %}" data-toc="{{ enable_toc }}">
+
+  <!-- Cogitator posts (Warhammer-related tech): Cinzel universe tag, then the non-40K categories -->
+  {%- if page.layout == 'post-cogitator' -%}
+    <nav class="post-topic-path" aria-label="Category">
+      <span class="cog-tag">Warhammer 40,000</span>
+      {%- for category in page.categories -%}
+        {%- unless category == '40K' or category == 'Warhammer40K' or category == 'Warhammer 40K' -%}
+          {%- assign cslug = category | slugify -%}
+          <span class="sep">/</span>
+          <a href="{{ '/categories/' | append: cslug | append: '/' | relative_url }}">{{ category }}</a>
+        {%- endunless -%}
+      {%- endfor -%}
+    </nav>
+  {%- endif -%}
 
   <!-- Category eyebrow — leads to the category collection page (skipped for W40K posts) -->
   {%- unless page.categories contains 'Warhammer40K' or page.categories contains 'Warhammer 40K' or page.categories contains '40K' -%}

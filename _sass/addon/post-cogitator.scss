@@ -1,0 +1,600 @@
+// ============================================================
+// Cogitator post — Warhammer-related tech entries
+// Layout:  post-cogitator (chains to post; article gets .cogitator-post)
+//
+// Keeps every normal post element and recolours it by overriding the
+// theme's CSS variables on <html> while such a post is on the page.
+//
+// Dark mode:  green phosphor on slate
+// Light mode: warm paper, amber touches, Cinzel initial, open quote
+// ============================================================
+
+$cog-display: 'Cinzel', serif;
+$cog-page: ':has(article.cogitator-post)';
+
+@mixin cog-dark-vars {
+  // theme
+  --main-bg: #0c0e12;
+  --topbar-bg: rgba(12, 14, 18, 0.64);
+  --main-border-color: rgba(100, 140, 40, 0.3);
+  --text-color: #b7c2a6;
+  --text-muted-color: #8a9877;
+  --heading-color: #e2e9d3;
+  --link-color: #a0c040;
+  --link-underline-color: rgba(160, 192, 64, 0.45);
+  --blockquote-border-color: #a0c040;
+  --blockquote-text-color: #b7c2a6;
+  --toc-highlight: #a0c040;
+  --highlighter-rouge-color: #c7d8a0;
+  --inline-code-bg: rgba(80, 120, 30, 0.16);
+  --tb-odd-bg: transparent;
+  --tb-even-bg: transparent;
+  --tb-border-color: rgba(100, 140, 40, 0.3);
+
+  // code block shell (_codeblock.scss)
+  --cb-body-bg: #111712;
+  --cb-header-bg: #151d15;
+  --cb-border: rgba(100, 140, 40, 0.34);
+  --cb-prompt-color: #a0c040;
+  --cb-lang-color: #a0c040;
+  --cb-divider: rgba(100, 140, 40, 0.34);
+  --highlight-bg-color: var(--cb-body-bg);
+  --language-border-color: var(--cb-border);
+
+  // local
+  --cog-acc: #a0c040;
+
+  // mermaid diagrams (mermaid.scss)
+  --mmd-bg: #111712;
+  --mmd-border: rgba(100, 140, 40, 0.34);
+  --mmd-shadow: none;
+  --mmd-node-fill: #18211a;
+  --mmd-node-stroke: #a0c040;
+  --mmd-node-text: #e2e9d3;
+  --mmd-cluster-fill: #0d120e;
+  --mmd-cluster-stroke: #5a8030;
+  --mmd-cluster-text: #b7c2a6;
+  --mmd-edge: #8fb03a;
+  --mmd-edge-text: #b7c2a6;
+  --mmd-actor-fill: #18211a;
+  --mmd-actor-stroke: #a0c040;
+  --mmd-actor-text: #e2e9d3;
+  --mmd-actor-line: #5a8030;
+  --mmd-signal: #8fb03a;
+  --mmd-signal-text: #b7c2a6;
+  --mmd-note-fill: #1f2a14;
+  --mmd-note-stroke: #c7d8a0;
+  --mmd-note-text: #c7d8a0;
+  --mmd-loop-line: #5a8030;
+  --mmd-loop-text: #c7d8a0;
+  --cog-panel: #151d15;
+  --cog-rule: rgba(100, 140, 40, 0.34);
+  --cog-glow: 0 0 8px rgba(140, 200, 50, 0.4);
+  --cog-select: rgba(120, 170, 50, 0.3);
+  --cog-ph: 160, 200, 60;
+}
+
+@mixin cog-light-vars {
+  // theme
+  --main-bg: #fdfcf9;
+  --topbar-bg: rgba(253, 252, 249, 0.64);
+  --main-border-color: rgba(60, 45, 10, 0.16);
+  --text-color: #37322c;
+  --text-muted-color: #6b6455;
+  --heading-color: #1e1c1a;
+  --link-color: #7a5a14;
+  --link-underline-color: rgba(122, 90, 20, 0.45);
+  --blockquote-text-color: #1e1c1a;
+  --toc-highlight: #7a5a14;
+  --highlighter-rouge-color: #4a3a12;
+  --inline-code-bg: #f4f1e8;
+  --tb-odd-bg: transparent;
+  --tb-even-bg: transparent;
+  --tb-border-color: rgba(60, 45, 10, 0.16);
+
+  // code block shell (_codeblock.scss)
+  --cb-body-bg: #f4f1e8;
+  --cb-header-bg: #f8f5ed;
+  --cb-border: rgba(192, 144, 48, 0.42);
+  --cb-prompt-color: #7a5a14;
+  --cb-lang-color: #7a5a14;
+  --cb-divider: rgba(192, 144, 48, 0.42);
+  --highlight-bg-color: var(--cb-body-bg);
+  --language-border-color: var(--cb-border);
+
+  // local
+  --cog-acc: #7a5a14;
+
+  // mermaid diagrams (mermaid.scss)
+  --mmd-bg: #f4f1e8;
+  --mmd-border: rgba(192, 144, 48, 0.42);
+  --mmd-shadow: none;
+  --mmd-node-fill: #fdfcf9;
+  --mmd-node-stroke: #9a7420;
+  --mmd-node-text: #1e1c1a;
+  --mmd-cluster-fill: #ebe6d6;
+  --mmd-cluster-stroke: #a8966a;
+  --mmd-cluster-text: #5c5546;
+  --mmd-edge: #7a5a14;
+  --mmd-edge-text: #37322c;
+  --mmd-actor-fill: #fdfcf9;
+  --mmd-actor-stroke: #9a7420;
+  --mmd-actor-text: #1e1c1a;
+  --mmd-actor-line: #a8966a;
+  --mmd-signal: #7a5a14;
+  --mmd-signal-text: #37322c;
+  --mmd-note-fill: #fbf0cf;
+  --mmd-note-stroke: #c09030;
+  --mmd-note-text: #5a4410;
+  --mmd-loop-line: #a8966a;
+  --mmd-loop-text: #5c5546;
+  --cog-panel: #f4f1e8;
+  --cog-rule: rgba(192, 144, 48, 0.42);
+  --cog-glow: 0 0 5px rgba(192, 144, 48, 0.6);
+  --cog-select: rgba(192, 144, 48, 0.3);
+  --cog-ph: 232, 160, 50;
+}
+
+// ── Palette: follows the theme toggle, falls back to the OS ───
+
+@media (prefers-color-scheme: light) {
+  html:not([data-mode])#{$cog-page} {
+    @include cog-light-vars;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-mode])#{$cog-page} {
+    @include cog-dark-vars;
+  }
+}
+
+html[data-mode='light']#{$cog-page} {
+  @include cog-light-vars;
+}
+
+html[data-mode='dark']#{$cog-page} {
+  @include cog-dark-vars;
+}
+
+// Rules that apply in light mode only.
+@mixin cog-light-only {
+  @media (prefers-color-scheme: light) {
+    html:not([data-mode]) & {
+      @content;
+    }
+  }
+
+  html[data-mode='light'] & {
+    @content;
+  }
+}
+
+// ── Elements (both modes) ─────────────────────────────────────
+
+article.cogitator-post {
+  ::selection {
+    background-color: var(--cog-select);
+    color: var(--heading-color);
+  }
+
+  // eyebrow: Cinzel universe tag, then the linked categories
+  .post-topic-path .cog-tag {
+    font-family: $cog-display;
+    font-weight: 600;
+    font-size: 0.8rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--cog-acc);
+    text-shadow: var(--cog-glow);
+  }
+
+  .post-topic-path .cog-tag + .sep {
+    margin: 0 0.55rem;
+  }
+
+  .content {
+    h2 {
+      border-bottom-color: var(--cog-rule);
+    }
+
+    a:not(.img-link):hover {
+      text-shadow: var(--cog-glow);
+    }
+
+    // code body: the syntax theme hard-codes its own background per mode
+    .highlight,
+    .highlight .w {
+      background-color: var(--cb-body-bg);
+    }
+
+    // code block header: language label picks up the phosphor
+    div[class^='language-'] .code-header span::after {
+      text-shadow: var(--cog-glow);
+    }
+
+    // table: boxed, filled header, strong first column
+    .table-wrapper {
+      border: 1px solid var(--cog-rule);
+      border-radius: 8px;
+
+      > table {
+        min-width: 100%;
+        margin-bottom: 0;
+
+        thead {
+          border-bottom: 1px solid var(--cog-rule);
+
+          th {
+            background: var(--cog-panel);
+            color: var(--cog-acc);
+            padding: 0.6rem 0.9rem;
+          }
+        }
+
+        tbody {
+          tr {
+            border-bottom: 1px solid var(--tb-border-color);
+
+            &:last-child {
+              border-bottom: 0;
+            }
+          }
+
+          td {
+            padding: 0.6rem 0.9rem;
+
+            &:first-child {
+              font-weight: 500;
+              color: var(--heading-color);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// ── Light mode only: Cinzel initial ───────────────────────────
+
+article.cogitator-post .content {
+  > p:first-of-type::first-letter {
+    @include cog-light-only {
+      font-family: $cog-display;
+      font-weight: 600;
+      font-size: 3.5em;
+      line-height: 0.82;
+      float: left;
+      padding: 0.08em 0.12em 0 0;
+      color: var(--cog-acc);
+    }
+  }
+}
+
+// ── Quotes: corner ticks on a faintly bulged, glowing screen ──
+//
+// Short quotes hug their text. The ticks are one rounded border masked down
+// to its four corners; the bulge is a centre-bright wash plus an edge shade.
+
+article.cogitator-post .content > blockquote:not([class*='prompt-']) {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  margin: 1.5rem 0;
+  padding: 0.95rem 1.5rem;
+  border-left: 0;
+  border-radius: 4px;
+  font-size: 1.04rem;
+  line-height: 1.7;
+  color: var(--heading-color);
+  text-shadow: 0 0 7px rgba(var(--cog-ph), 0.22);
+  background: radial-gradient(
+    ellipse at 50% 45%,
+    rgba(var(--cog-ph), 0.085),
+    rgba(var(--cog-ph), 0.02) 78%
+  );
+  box-shadow:
+    inset 0 0 18px rgba(0, 0, 0, 0.28),
+    0 0 14px -6px rgba(var(--cog-ph), 0.45);
+
+  // on paper the glow only muddies: flat faint tint, crisp ticks
+  @include cog-light-only {
+    text-shadow: none;
+    box-shadow: none;
+    background: rgba(var(--cog-ph), 0.05);
+  }
+
+  &::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border: 1px solid var(--cog-acc);
+    border-radius: inherit;
+    pointer-events: none;
+    filter: drop-shadow(0 0 3px rgba(var(--cog-ph), 0.6));
+
+    @include cog-light-only {
+      filter: none;
+    }
+
+    $tick: 14px 14px no-repeat;
+    -webkit-mask:
+      linear-gradient(#000 0 0) 0 0 / #{$tick},
+      linear-gradient(#000 0 0) 100% 0 / #{$tick},
+      linear-gradient(#000 0 0) 0 100% / #{$tick},
+      linear-gradient(#000 0 0) 100% 100% / #{$tick};
+    mask:
+      linear-gradient(#000 0 0) 0 0 / #{$tick},
+      linear-gradient(#000 0 0) 100% 0 / #{$tick},
+      linear-gradient(#000 0 0) 0 100% / #{$tick},
+      linear-gradient(#000 0 0) 100% 100% / #{$tick};
+  }
+
+  > p:last-child {
+    margin-bottom: 0;
+  }
+}
+
+// ── Image feed: every image reads as a colour pict-feed ───────
+//
+// Muted colour, RGB phosphor grille, crawling scanlines, a red/blue lens
+// fringe (the #cog-fringe filter in _layouts/post-cogitator.html), a phosphor
+// cast, a rolling band and a slight irregular flicker. Applied to images in
+// the post body and to the click-to-zoom preview (GLightbox).
+
+// brightness holds between steps instead of pulsing
+@keyframes cog-feed-flicker {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  8% {
+    opacity: 0.975;
+  }
+  9% {
+    opacity: 1;
+  }
+  31% {
+    opacity: 0.985;
+  }
+  33% {
+    opacity: 0.96;
+  }
+  34% {
+    opacity: 1;
+  }
+  62% {
+    opacity: 0.98;
+  }
+  77% {
+    opacity: 0.965;
+  }
+  78% {
+    opacity: 0.99;
+  }
+  79% {
+    opacity: 1;
+  }
+}
+
+@keyframes cog-feed-roll {
+  from {
+    transform: translateY(-110%);
+  }
+  to {
+    transform: translateY(500%);
+  }
+}
+
+@keyframes cog-feed-crawl {
+  to {
+    background-position:
+      0 3px,
+      0 0,
+      0 0;
+  }
+}
+
+@mixin cog-feed-image {
+  filter: saturate(0.72) contrast(1.12) brightness(1.04) url(#cog-fringe);
+  animation: cog-feed-flicker 5.2s steps(1) infinite;
+}
+
+// The element wrapping the image. Its two pseudo-elements carry the overlays.
+@mixin cog-feed-screen {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: #050705;
+
+  &::before,
+  &::after {
+    content: '';
+    position: absolute;
+    pointer-events: none;
+  }
+
+  // scanlines, RGB grille, phosphor cast falling off to a dark vignette
+  &::before {
+    inset: 0;
+    width: auto;
+    height: auto;
+    transform: none;
+    border-radius: inherit;
+    background:
+      repeating-linear-gradient(to bottom, transparent 0 1.5px, rgba(0, 0, 0, 0.3) 2px 3px),
+      repeating-linear-gradient(
+        to right,
+        rgba(255, 60, 60, 0.16) 0 1px,
+        rgba(60, 255, 90, 0.16) 1px 2px,
+        rgba(70, 90, 255, 0.16) 2px 3px
+      ),
+      radial-gradient(
+        ellipse at center,
+        rgba(var(--cog-ph), 0.16) 0%,
+        rgba(var(--cog-ph), 0.06) 50%,
+        rgba(0, 0, 0, 0.55) 100%
+      );
+    background-size:
+      100% 3px,
+      3px 100%,
+      100% 100%;
+    mix-blend-mode: hard-light;
+    box-shadow: inset 0 0 46px rgba(0, 0, 0, 0.6);
+    animation: cog-feed-crawl 0.18s steps(3) infinite;
+  }
+
+  // rolling band
+  &::after {
+    inset: 0 0 auto;
+    height: 26%;
+    background: linear-gradient(to bottom, transparent, rgba(255, 255, 255, 0.06) 50%, transparent);
+    animation: cog-feed-roll 7s linear infinite;
+  }
+}
+
+// in the post body; waits for Chirpy's loading shimmer, which uses ::before
+article.cogitator-post .content a.img-link {
+  border-radius: 6px;
+  box-shadow:
+    0 0 0 1px rgba(var(--cog-ph), 0.28),
+    0 0 26px rgba(var(--cog-ph), 0.12);
+
+  > img {
+    border-radius: 0;
+
+    @include cog-feed-image;
+  }
+
+  &:not(.shimmer) {
+    @include cog-feed-screen;
+  }
+}
+
+// in the preview, which GLightbox appends to <body>
+html#{$cog-page} .glightbox-container .gslide-image {
+  @include cog-feed-screen;
+
+  img {
+    @include cog-feed-image;
+  }
+}
+
+// ── Redaction: a censor bar over spoilers ─────────────────────
+//
+//   <span class="cog-redact" tabindex="0">hidden text</span>
+//
+// A solid phosphor bar with fine hatching. Hover, tap or keyboard focus lifts
+// it; the text stays in the page for screen readers and search.
+
+article.cogitator-post .content .cog-redact {
+  padding: 0.05em 0.25em;
+  border-radius: 2px;
+  color: transparent;
+  background-color: var(--cog-acc);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent 0 3px,
+    rgba(0, 0, 0, 0.22) 3px 4px
+  );
+  box-shadow: var(--cog-glow);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  cursor: help;
+  transition:
+    color 0.25s ease,
+    background-color 0.25s ease,
+    box-shadow 0.25s ease;
+
+  &:hover,
+  &:focus {
+    color: var(--heading-color);
+    background-color: color-mix(in srgb, var(--cog-acc) 16%, transparent);
+    background-image: none;
+    box-shadow: none;
+    outline: none;
+  }
+
+  &:focus-visible {
+    outline: 1px solid var(--cog-acc);
+    outline-offset: 1px;
+  }
+}
+
+// ── Image panels: one wide image over a row of two ────────────
+//
+//   <div class="cog-panels" style="--cog-panel-cols: 980fr 896fr" markdown="1">
+//   ![..](wide.jpg) ![..](left.jpg) ![..](right.jpg)
+//   </div>
+//
+// --cog-panel-cols takes the pixel widths of the two lower images (at equal
+// heights) as fr units, so the row lines up. Stacks into one column on phones.
+
+article.cogitator-post .content .cog-panels {
+  margin: 1.6rem 0;
+
+  > p {
+    display: grid;
+    grid-template-columns: var(--cog-panel-cols, 1fr 1fr);
+    gap: 6px;
+    margin: 0;
+  }
+
+  // undo Chirpy's centring offset and spacing for single images
+  a.img-link {
+    display: block;
+    left: auto;
+    transform: none;
+    margin: 0;
+    border-radius: 3px;
+
+    &:first-child {
+      grid-column: 1 / -1;
+    }
+
+    // keep the three screens from flickering and rolling in step
+    &:nth-child(2) {
+      > img,
+      &::after {
+        animation-delay: -2.3s;
+      }
+    }
+
+    &:nth-child(3) {
+      > img,
+      &::after {
+        animation-delay: -4.1s;
+      }
+    }
+
+    > img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+  }
+
+  @media (max-width: 600px) {
+    > p {
+      grid-template-columns: 1fr;
+    }
+  }
+}
+
+// the filter's <svg> holder sits in the post body and must not take space
+article.cogitator-post .cog-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  article.cogitator-post .content a.img-link,
+  html#{$cog-page} .glightbox-container .gslide-image {
+    &::before,
+    &::after,
+    img {
+      animation: none;
+    }
+  }
+}
